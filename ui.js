@@ -1,0 +1,985 @@
+/* global window, document, fetch, MutationObserver, ResizeObserver */
+(function () {
+  'use strict'
+  if (window.__dshAfterworkLoaded) return
+  window.__dshAfterworkLoaded = true
+
+  var BASE = '/api/dsh-afterwork'
+  var ENTRY_ATTR = 'data-dsh-aw-entry'
+  var STYLE_ID = 'dsh-aw-styles'
+
+  var MODES = [
+    {
+      id: 'shutdown',
+      label: '完成后关机',
+      shortLabel: '关机',
+      desc: '全部任务完成后倒计时关闭计算机',
+      icon: 'power',
+    },
+    {
+      id: 'restart',
+      label: '完成后重启',
+      shortLabel: '重启',
+      desc: '全部任务完成后倒计时重新启动',
+      icon: 'restart',
+    },
+    {
+      id: 'hibernate',
+      label: '完成后休眠',
+      shortLabel: '休眠',
+      desc: '全部任务完成后保存状态并休眠',
+      icon: 'moon',
+    },
+    {
+      id: 'lock',
+      label: '完成后锁屏',
+      shortLabel: '锁屏',
+      desc: '全部任务完成后锁定 Windows 屏幕',
+      icon: 'lock',
+    },
+    {
+      id: 'off',
+      label: '关闭自动操作',
+      shortLabel: '关闭',
+      desc: '任务完成后不执行任何电源操作',
+      icon: 'off',
+    },
+  ]
+
+  var MODE_MAP = {}
+  for (var i = 0; i < MODES.length; i++) MODE_MAP[MODES[i].id] = MODES[i]
+
+  var currentState = {
+    armed: false,
+    mode: 'off',
+    countdownMode: null,
+    state: 'idle',
+    osScheduleState: 'none',
+    localExecState: 'none',
+    deadline: 0,
+    countdownSec: 60,
+    onlyOnSuccess: true,
+    agentsAvailable: true,
+    activeCount: 0,
+    rootCount: 0,
+    erroredCount: 0,
+    lastSkip: null,
+    lastError: null,
+  }
+
+  var tornDown = false
+  var styleEl = null
+  var entryWrap = null
+  var triggerBtn = null
+  var glyphSpan = null
+  var titleSpan = null
+  var trailingSpan = null
+  var statusDot = null
+  var chevronSpan = null
+  var menuEl = null
+  var menuFooterEl = null
+  var menuCountdownEl = null
+  var menuErrEl = null
+  var bannerEl = null
+  var bannerErrEl = null
+  var noteEl = null
+
+  var noteTimer = null
+  var attachTimer = null
+  var pollInterval = null
+  var bodyObserver = null
+  var navResizeObserver = null
+  var observedNav = null
+
+  var lastSkipShownAt = 0
+  var lastErrorShownAt = 0
+  var cancelFailureText = ''
+  var pollFailureCount = 0
+  var consecutive404Count = 0
+  var menuOpen = false
+  var isCollapsed = false
+
+  function createSvg(kind, size) {
+    var s = size || 16
+    var ns = 'http://www.w3.org/2000/svg'
+    var svg = document.createElementNS(ns, 'svg')
+    svg.setAttribute('width', String(s))
+    svg.setAttribute('height', String(s))
+    svg.setAttribute('viewBox', '0 0 24 24')
+    svg.setAttribute('fill', 'none')
+    svg.setAttribute('stroke', 'currentColor')
+    svg.setAttribute('stroke-width', '1.8')
+    svg.setAttribute('stroke-linecap', 'round')
+    svg.setAttribute('stroke-linejoin', 'round')
+    svg.setAttribute('aria-hidden', 'true')
+
+    function add(tag, attrs) {
+      var el = document.createElementNS(ns, tag)
+      for (var k in attrs) {
+        if (Object.prototype.hasOwnProperty.call(attrs, k)) el.setAttribute(k, attrs[k])
+      }
+      svg.appendChild(el)
+    }
+
+    if (kind === 'power') {
+      add('path', { d: 'M12 3v9' })
+      add('path', { d: 'M18.36 6.64a9 9 0 1 1-12.73 0' })
+    } else if (kind === 'restart') {
+      add('path', { d: 'M3 12a9 9 0 1 0 3-6.7L3 8' })
+      add('path', { d: 'M3 3v5h5' })
+    } else if (kind === 'moon') {
+      add('path', { d: 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z' })
+    } else if (kind === 'lock') {
+      add('rect', { x: '4', y: '11', width: '16', height: '10', rx: '2' })
+      add('path', { d: 'M8 11V7a4 4 0 0 1 8 0v4' })
+    } else if (kind === 'off') {
+      add('circle', { cx: '12', cy: '12', r: '9' })
+      add('path', { d: 'M5.6 5.6l12.8 12.8' })
+    } else if (kind === 'check') {
+      add('path', { d: 'M5 12.5l4.5 4.5L19 7.5' })
+    } else if (kind === 'chevron') {
+      add('path', { d: 'M6 9l6 6 6-6' })
+    }
+    return svg
+  }
+
+  function makeEl(tag, cls, text) {
+    var el = document.createElement(tag)
+    if (cls) el.className = cls
+    if (text !== undefined) el.textContent = text
+    return el
+  }
+
+  function postJson(endpoint, body) {
+    var init = { method: 'POST', headers: {} }
+    if (body !== undefined) {
+      init.headers['content-type'] = 'application/json'
+      init.body = JSON.stringify(body)
+    }
+    return fetch(BASE + endpoint, init)
+      .then(function (r) {
+        return r.json().catch(function () { return null }).then(function (data) {
+          return { ok: r.ok, status: r.status, data: data }
+        })
+      })
+      .catch(function (err) {
+        return {
+          ok: false,
+          status: 0,
+          data: null,
+          networkError: err && err.message ? err.message : '网络请求失败',
+        }
+      })
+  }
+
+  function injectStyles() {
+    if (document.getElementById(STYLE_ID)) {
+      styleEl = document.getElementById(STYLE_ID)
+      return
+    }
+    styleEl = document.createElement('style')
+    styleEl.id = STYLE_ID
+    styleEl.textContent = [
+      '.dsh-aw-entry{position:relative;display:flex;flex-direction:column;min-width:0;}',
+      '.dsh-aw-trigger{display:flex;align-items:center;gap:8px;width:100%;min-width:0;min-height:34px;padding:6px 10px;margin:0;',
+      'border:0;border-radius:var(--dsw-radius-md,8px);background:transparent;',
+      'color:var(--dsw-alias-label-primary,inherit);font:inherit;text-align:left;cursor:pointer;user-select:none;',
+      'transition:background-color .14s ease,color .14s ease;}',
+      '.dsh-aw-trigger:hover,.dsh-aw-trigger[aria-expanded="true"]{background-color:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));}',
+      '.dsh-aw-trigger:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4d88ff);outline-offset:-2px;}',
+      '.dsh-aw-trigger.dsh-aw-armed .dsh-aw-glyph{color:var(--dsw-alias-state-warn-primary,#eab308);}',
+      '.dsh-aw-trigger.dsh-aw-countdown .dsh-aw-glyph{color:var(--dsw-alias-state-error-primary,#ef4444);}',
+      '.dsh-aw-glyph{flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--dsw-alias-menu-icon,currentColor);}',
+      '.dsh-aw-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      '.dsh-aw-trailing{flex:none;display:inline-flex;align-items:center;gap:6px;margin-left:auto;}',
+      '.dsh-aw-dot{width:7px;height:7px;border-radius:999px;display:none;flex:none;}',
+      '.dsh-aw-dot.on{display:inline-block;background:var(--dsw-alias-state-warn-primary,#eab308);box-shadow:0 0 0 2px rgba(234,179,8,.22);}',
+      '.dsh-aw-dot.countdown{display:inline-block;background:var(--dsw-alias-state-error-primary,#ef4444);box-shadow:0 0 0 2px rgba(239,68,68,.25);}',
+      '.dsh-aw-chevron{display:inline-flex;align-items:center;justify-content:center;opacity:.55;transition:transform .16s ease,opacity .14s ease;}',
+      '.dsh-aw-trigger:hover .dsh-aw-chevron,.dsh-aw-trigger[aria-expanded="true"] .dsh-aw-chevron{opacity:.9;}',
+      '.dsh-aw-trigger[aria-expanded="true"] .dsh-aw-chevron{transform:rotate(180deg);}',
+      '.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-trigger{width:36px;height:36px;min-height:36px;padding:0;justify-content:center;margin:0 auto;}',
+      '.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-title,.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-trailing{display:none;}',
+      '.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-trigger.dsh-aw-armed::after,',
+      '.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-trigger.dsh-aw-countdown::after{',
+      'content:"";position:absolute;right:6px;top:6px;width:6px;height:6px;border-radius:999px;background:var(--dsw-alias-state-warn-primary,#eab308);}',
+      '.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-trigger.dsh-aw-countdown::after{background:var(--dsw-alias-state-error-primary,#ef4444);}',
+
+      '.dsh-aw-menu{position:fixed;z-index:2147483200;display:none;width:268px;max-width:calc(100vw - 24px);',
+      'padding:6px;border-radius:var(--dsw-radius-lg,12px);',
+      'background:var(--dsw-menu-surface-fill,var(--dsw-alias-bg-layer-2,rgba(24,24,28,.96)));',
+      'backdrop-filter:var(--dsw-menu-backdrop-filter,blur(12px));-webkit-backdrop-filter:var(--dsw-menu-backdrop-filter,blur(12px));',
+      'border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.12));',
+      'box-shadow:var(--dsw-shadow-lv3,0 10px 30px rgba(0,0,0,.38));',
+      'color:var(--dsw-alias-label-primary,#f2f2f4);',
+      'font:13px/1.4 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;}',
+      '.dsh-aw-menu.open{display:block;}',
+      '.dsh-aw-menu-hdr{padding:6px 8px 4px;font-size:11px;font-weight:600;letter-spacing:.02em;',
+      'color:var(--dsw-alias-label-tertiary,rgba(160,160,175,.85));}',
+      '.dsh-aw-item{display:flex;align-items:center;gap:10px;width:100%;padding:7px 8px;margin:1px 0;border:0;',
+      'border-radius:var(--dsw-radius-md,8px);background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer;',
+      'transition:background-color .12s ease;}',
+      '.dsh-aw-item:hover,.dsh-aw-item:focus-visible{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14));outline:none;}',
+      '.dsh-aw-item:focus-visible{box-shadow:inset 0 0 0 1.5px var(--dsw-alias-state-business-primary,#4d88ff);}',
+      '.dsh-aw-item.active{background:var(--dsw-alias-interactive-bg-active,rgba(128,128,128,.18));}',
+      '.dsh-aw-item-icon{flex:none;display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;',
+      'color:var(--dsw-alias-menu-icon,currentColor);opacity:.9;}',
+      '.dsh-aw-item.active .dsh-aw-item-icon{color:var(--dsw-alias-state-warn-primary,#eab308);opacity:1;}',
+      '.dsh-aw-item[data-mode="off"].active .dsh-aw-item-icon{color:var(--dsw-alias-label-secondary,currentColor);}',
+      '.dsh-aw-item-body{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:1px;}',
+      '.dsh-aw-item-label{font-size:13px;font-weight:500;line-height:1.35;}',
+      '.dsh-aw-item-desc{font-size:11px;line-height:1.3;color:var(--dsw-alias-label-tertiary,rgba(160,160,175,.8));}',
+      '.dsh-aw-item-check{flex:none;width:16px;height:16px;display:inline-flex;align-items:center;justify-content:center;',
+      'color:var(--dsw-alias-state-warn-primary,#eab308);visibility:hidden;}',
+      '.dsh-aw-item.active .dsh-aw-item-check{visibility:visible;}',
+      '.dsh-aw-item[data-mode="off"].active .dsh-aw-item-check{color:var(--dsw-alias-label-secondary,currentColor);}',
+      '.dsh-aw-sep{height:1px;margin:6px 4px;background:var(--dsw-alias-border-l1,rgba(128,128,128,.18));}',
+      '.dsh-aw-toggle{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;padding:7px 8px;border:0;',
+      'border-radius:var(--dsw-radius-md,8px);background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer;}',
+      '.dsh-aw-toggle:hover,.dsh-aw-toggle:focus-visible{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14));outline:none;}',
+      '.dsh-aw-toggle:focus-visible{box-shadow:inset 0 0 0 1.5px var(--dsw-alias-state-business-primary,#4d88ff);}',
+      '.dsh-aw-switch{position:relative;flex:none;width:30px;height:17px;border-radius:999px;',
+      'background:var(--dsw-alias-border-l3,rgba(128,128,128,.35));transition:background-color .16s ease;}',
+      '.dsh-aw-switch::after{content:"";position:absolute;left:2px;top:2px;width:13px;height:13px;border-radius:999px;',
+      'background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .16s ease;}',
+      '.dsh-aw-toggle[aria-checked="true"] .dsh-aw-switch{background:var(--dsw-alias-state-business-primary,#3b82f6);}',
+      '.dsh-aw-toggle[aria-checked="true"] .dsh-aw-switch::after{transform:translateX(13px);}',
+      '.dsh-aw-menu-cd{display:none;margin:6px 4px 2px;padding:8px 10px;border-radius:var(--dsw-radius-md,8px);',
+      'background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.3);}',
+      '.dsh-aw-menu-cd.show{display:flex;align-items:center;justify-content:space-between;gap:8px;}',
+      '.dsh-aw-menu-cd-text{font-size:12px;font-weight:600;color:var(--dsw-alias-state-error-primary,#ef4444);}',
+      '.dsh-aw-menu-err{display:none;margin:6px 4px 2px;padding:6px 8px;border-radius:var(--dsw-radius-sm,6px);',
+      'font-size:12px;line-height:1.35;color:var(--dsw-alias-state-error-primary,#ef4444);',
+      'background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.28);}',
+      '.dsh-aw-menu-err.show{display:block;}',
+      '.dsh-aw-cancel-btn{flex:none;border:0;border-radius:var(--dsw-radius-sm,6px);padding:5px 10px;font-size:12px;font-weight:500;',
+      'color:#fff;background:var(--dsw-alias-state-error-primary,#e5484d);cursor:pointer;}',
+      '.dsh-aw-cancel-btn:hover{filter:brightness(1.08);}',
+      '.dsh-aw-cancel-btn:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4d88ff);outline-offset:2px;}',
+      '.dsh-aw-menu-foot{padding:5px 8px 3px;font-size:11px;color:var(--dsw-alias-label-tertiary,rgba(160,160,175,.8));}',
+
+      '.dsh-aw-toast{position:fixed;top:16px;right:16px;z-index:2147483250;display:none;width:324px;max-width:calc(100vw - 32px);',
+      'padding:14px 16px;border-radius:var(--dsw-radius-lg,12px);',
+      'background:var(--dsw-menu-surface-fill,var(--dsw-alias-bg-layer-2,rgba(20,20,25,.95)));',
+      'backdrop-filter:var(--dsw-menu-backdrop-filter,blur(12px));-webkit-backdrop-filter:var(--dsw-menu-backdrop-filter,blur(12px));',
+      'border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.14));',
+      'box-shadow:var(--dsw-shadow-lv3,0 10px 30px rgba(0,0,0,.42));',
+      'color:var(--dsw-alias-label-primary,#f2f2f4);',
+      'font:13px/1.45 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;}',
+      '.dsh-aw-toast.show{display:block;}',
+      '.dsh-aw-toast .t{font-weight:600;font-size:14px;margin-bottom:4px;}',
+      '.dsh-aw-toast.warn .t{color:var(--dsw-alias-state-warn-primary,#eab308);}',
+      '.dsh-aw-toast.danger .t{color:var(--dsw-alias-state-error-primary,#ef4444);}',
+      '.dsh-aw-toast .b{color:var(--dsw-alias-label-secondary,rgba(200,200,210,.9));margin-bottom:8px;}',
+      '.dsh-aw-toast-err{display:none;margin-bottom:10px;padding:6px 8px;border-radius:var(--dsw-radius-sm,6px);',
+      'font-size:12px;line-height:1.35;color:var(--dsw-alias-state-error-primary,#ef4444);',
+      'background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.28);}',
+      '.dsh-aw-toast-err.show{display:block;}',
+      '.dsh-aw-toast-actions{display:flex;align-items:center;gap:8px;}',
+    ].join('')
+    document.head.appendChild(styleEl)
+  }
+
+  function handleCancelClick() {
+    cancelFailureText = ''
+    return postJson('/cancel').then(function (res) {
+      if (res.data && typeof res.data === 'object') {
+        applyState(res.data)
+      }
+      if (!res.ok || (res.data && res.data.ok === false)) {
+        var detail = (res.data && res.data.error) || res.networkError || ('HTTP ' + res.status)
+        cancelFailureText = res.status === 409
+          ? detail
+          : ('取消失败：' + detail + '（请重试或在终端执行 shutdown /a）')
+        renderState()
+      } else {
+        cancelFailureText = ''
+        renderState()
+      }
+    })
+  }
+
+  function getFocusableMenuItems() {
+    if (!menuEl) return []
+    var all = menuEl.querySelectorAll('.dsh-aw-item, .dsh-aw-toggle, .dsh-aw-cancel-btn')
+    var out = []
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i]
+      if (el.classList.contains('dsh-aw-cancel-btn') && (!menuCountdownEl || !menuCountdownEl.classList.contains('show'))) {
+        continue
+      }
+      out.push(el)
+    }
+    return out
+  }
+
+  function focusInitialMenuItem() {
+    if (!menuEl) return
+    var active = menuEl.querySelector('.dsh-aw-item.active')
+    if (active && typeof active.focus === 'function') {
+      active.focus()
+      return
+    }
+    var items = getFocusableMenuItems()
+    if (items.length > 0 && typeof items[0].focus === 'function') {
+      items[0].focus()
+    }
+  }
+
+  function buildSidebarEntry() {
+    if (entryWrap) return entryWrap
+
+    entryWrap = makeEl('div', 'dsh-aw-entry')
+    entryWrap.setAttribute(ENTRY_ATTR, '1')
+
+    triggerBtn = makeEl('button', 'dsh-aw-trigger')
+    triggerBtn.type = 'button'
+    triggerBtn.setAttribute('aria-haspopup', 'true')
+    triggerBtn.setAttribute('aria-expanded', 'false')
+    triggerBtn.setAttribute('aria-label', '下班助手')
+
+    glyphSpan = makeEl('span', 'dsh-aw-glyph')
+    glyphSpan.setAttribute('aria-hidden', 'true')
+    glyphSpan.appendChild(createSvg('power', 16))
+
+    titleSpan = makeEl('span', 'dsh-aw-title', '下班助手')
+
+    trailingSpan = makeEl('span', 'dsh-aw-trailing')
+    statusDot = makeEl('span', 'dsh-aw-dot')
+    chevronSpan = makeEl('span', 'dsh-aw-chevron')
+    chevronSpan.appendChild(createSvg('chevron', 13))
+    trailingSpan.appendChild(statusDot)
+    trailingSpan.appendChild(chevronSpan)
+
+    triggerBtn.appendChild(glyphSpan)
+    triggerBtn.appendChild(titleSpan)
+    triggerBtn.appendChild(trailingSpan)
+
+    triggerBtn.addEventListener('click', function (ev) {
+      ev.stopPropagation()
+      setMenuOpen(!menuOpen, { restoreFocus: false, focusMenu: !menuOpen })
+    })
+    triggerBtn.addEventListener('keydown', function (ev) {
+      if (ev.key === 'ArrowDown' || ev.key === 'Enter' || ev.key === ' ') {
+        if (!menuOpen) {
+          ev.preventDefault()
+          setMenuOpen(true, { focusMenu: true })
+        }
+      }
+    })
+
+    entryWrap.appendChild(triggerBtn)
+    return entryWrap
+  }
+
+  function onDocumentPointerDown(ev) {
+    if (!menuOpen) return
+    if (menuEl && menuEl.contains(ev.target)) return
+    if (entryWrap && entryWrap.contains(ev.target)) return
+    setMenuOpen(false, { restoreFocus: false })
+  }
+
+  function onDocumentKeyDown(ev) {
+    if (ev.key === 'Escape' && menuOpen) {
+      ev.preventDefault()
+      setMenuOpen(false, { restoreFocus: true })
+    }
+  }
+
+  function onWindowResize() {
+    if (menuOpen) positionMenu()
+    syncEntryGeometry()
+  }
+
+  function onWindowScroll() {
+    if (menuOpen) positionMenu()
+  }
+
+  function buildMenuAndToasts() {
+    if (menuEl) return
+
+    menuEl = makeEl('div', 'dsh-aw-menu')
+    menuEl.setAttribute('role', 'menu')
+    menuEl.setAttribute('aria-label', '任务完成后电源操作')
+
+    menuEl.appendChild(makeEl('div', 'dsh-aw-menu-hdr', '全部任务完成后'))
+
+    for (var i = 0; i < MODES.length; i++) {
+      (function (m) {
+        var btn = makeEl('button', 'dsh-aw-item')
+        btn.type = 'button'
+        btn.setAttribute('role', 'menuitemradio')
+        btn.setAttribute('aria-checked', 'false')
+        btn.setAttribute('data-mode', m.id)
+
+        var icon = makeEl('span', 'dsh-aw-item-icon')
+        icon.appendChild(createSvg(m.icon, 15))
+
+        var body = makeEl('span', 'dsh-aw-item-body')
+        body.appendChild(makeEl('span', 'dsh-aw-item-label', m.label))
+        body.appendChild(makeEl('span', 'dsh-aw-item-desc', m.desc))
+
+        var check = makeEl('span', 'dsh-aw-item-check')
+        check.appendChild(createSvg('check', 14))
+
+        btn.appendChild(icon)
+        btn.appendChild(body)
+        btn.appendChild(check)
+
+        btn.addEventListener('click', function () {
+          var endpoint = m.id === 'off' ? '/disarm' : '/arm'
+          var payload = m.id === 'off' ? undefined : { mode: m.id }
+          postJson(endpoint, payload).then(function (res) {
+            if (res.data && typeof res.data === 'object') applyState(res.data)
+            if (!res.ok) {
+              var detail = (res.data && res.data.error) || res.networkError || ('HTTP ' + res.status)
+              cancelFailureText = '操作失败：' + detail
+              renderState()
+              return
+            }
+            cancelFailureText = ''
+            setMenuOpen(false, { restoreFocus: true })
+          })
+        })
+
+        menuEl.appendChild(btn)
+      })(MODES[i])
+    }
+
+    menuEl.appendChild(makeEl('div', 'dsh-aw-sep'))
+
+    var successToggle = makeEl('button', 'dsh-aw-toggle')
+    successToggle.type = 'button'
+    successToggle.setAttribute('role', 'menuitemcheckbox')
+    successToggle.setAttribute('aria-checked', 'true')
+    successToggle.setAttribute('data-dsh-aw-only-success', '1')
+    var toggleBody = makeEl('span', 'dsh-aw-item-body')
+    toggleBody.appendChild(makeEl('span', 'dsh-aw-item-label', '仅全部成功时执行'))
+    toggleBody.appendChild(makeEl('span', 'dsh-aw-item-desc', '有会话出错时自动跳过'))
+    var sw = makeEl('span', 'dsh-aw-switch')
+    successToggle.appendChild(toggleBody)
+    successToggle.appendChild(sw)
+    successToggle.addEventListener('click', function () {
+      var next = !currentState.onlyOnSuccess
+      postJson('/config', { onlyOnSuccess: next }).then(function (res) {
+        if (res.data && typeof res.data === 'object') applyState(res.data)
+        if (!res.ok) {
+          var detail = (res.data && res.data.error) || res.networkError || ('HTTP ' + res.status)
+          showToast('更新设置失败', detail, 'danger')
+        }
+      })
+    })
+    menuEl.appendChild(successToggle)
+
+    menuCountdownEl = makeEl('div', 'dsh-aw-menu-cd')
+    var cdText = makeEl('span', 'dsh-aw-menu-cd-text', '')
+    var cdCancel = makeEl('button', 'dsh-aw-cancel-btn', '立即取消')
+    cdCancel.type = 'button'
+    cdCancel.addEventListener('click', handleCancelClick)
+    menuCountdownEl.appendChild(cdText)
+    menuCountdownEl.appendChild(cdCancel)
+    menuEl.appendChild(menuCountdownEl)
+
+    menuErrEl = makeEl('div', 'dsh-aw-menu-err', '')
+    menuEl.appendChild(menuErrEl)
+
+    menuFooterEl = makeEl('div', 'dsh-aw-menu-foot', '')
+    menuEl.appendChild(menuFooterEl)
+
+    menuEl.addEventListener('keydown', function (ev) {
+      var items = getFocusableMenuItems()
+      if (items.length === 0) return
+      var idx = items.indexOf(document.activeElement)
+      if (ev.key === 'ArrowDown') {
+        ev.preventDefault()
+        items[(idx + 1 + items.length) % items.length].focus()
+      } else if (ev.key === 'ArrowUp') {
+        ev.preventDefault()
+        items[(idx <= 0 ? items.length - 1 : idx - 1)].focus()
+      } else if (ev.key === 'Home') {
+        ev.preventDefault()
+        items[0].focus()
+      } else if (ev.key === 'End') {
+        ev.preventDefault()
+        items[items.length - 1].focus()
+      } else if (ev.key === 'Tab') {
+        setMenuOpen(false, { restoreFocus: false })
+      }
+    })
+
+    document.body.appendChild(menuEl)
+
+    // Countdown banner (always visible during countdown even when dropdown is closed)
+    bannerEl = makeEl('div', 'dsh-aw-toast danger')
+    bannerEl.setAttribute('role', 'alert')
+    bannerEl.appendChild(makeEl('div', 't', '任务已完成'))
+    bannerEl.appendChild(makeEl('div', 'b', ''))
+    bannerErrEl = makeEl('div', 'dsh-aw-toast-err', '')
+    bannerEl.appendChild(bannerErrEl)
+    var actions = makeEl('div', 'dsh-aw-toast-actions')
+    var cancelBtn = makeEl('button', 'dsh-aw-cancel-btn', '取消执行')
+    cancelBtn.type = 'button'
+    cancelBtn.addEventListener('click', handleCancelClick)
+    actions.appendChild(cancelBtn)
+    bannerEl.appendChild(actions)
+    document.body.appendChild(bannerEl)
+
+    // Skip / error notice toast
+    noteEl = makeEl('div', 'dsh-aw-toast warn')
+    noteEl.setAttribute('role', 'status')
+    noteEl.appendChild(makeEl('div', 't', '已跳过自动操作'))
+    noteEl.appendChild(makeEl('div', 'b', ''))
+    document.body.appendChild(noteEl)
+
+    document.addEventListener('pointerdown', onDocumentPointerDown)
+    document.addEventListener('keydown', onDocumentKeyDown)
+    window.addEventListener('resize', onWindowResize)
+    window.addEventListener('scroll', onWindowScroll, true)
+  }
+
+  function positionMenu() {
+    if (!menuEl || !triggerBtn || !menuOpen) return
+    var rect = triggerBtn.getBoundingClientRect()
+    var mw = menuEl.offsetWidth || 268
+    var mh = menuEl.offsetHeight || 280
+    var vw = window.innerWidth
+    var vh = window.innerHeight
+    var left, top
+
+    if (isCollapsed) {
+      left = Math.min(rect.right + 10, vw - mw - 12)
+      top = Math.min(Math.max(12, rect.top), Math.max(12, vh - mh - 12))
+    } else {
+      left = Math.max(12, Math.min(rect.left, vw - mw - 12))
+      var below = rect.bottom + 6
+      if (below + mh <= vh - 12) {
+        top = below
+      } else {
+        top = Math.max(12, rect.top - mh - 6)
+      }
+    }
+
+    menuEl.style.left = Math.round(left) + 'px'
+    menuEl.style.top = Math.round(top) + 'px'
+  }
+
+  function setMenuOpen(open, opts) {
+    menuOpen = !!open
+    if (!menuEl || !triggerBtn) return
+    triggerBtn.setAttribute('aria-expanded', menuOpen ? 'true' : 'false')
+    if (menuOpen) {
+      menuEl.classList.add('open')
+      positionMenu()
+      if (!opts || opts.focusMenu !== false) focusInitialMenuItem()
+    } else {
+      menuEl.classList.remove('open')
+      if (opts && opts.restoreFocus && triggerBtn && typeof triggerBtn.focus === 'function') {
+        triggerBtn.focus()
+      }
+    }
+  }
+
+  /**
+   * Score how confidently a <nav> is DSH's left sidebar panel-list <nav>
+   * (above Workspaces) rather than an unrelated header/dialog/content nav.
+   * Returns 0 if rejected, higher score = stronger match.
+   */
+  function sidebarNavConfidence(nav) {
+    if (!nav) return 0
+    if (entryWrap && entryWrap.contains(nav)) return 0
+    if (nav.closest && nav.closest('header, main, [role="dialog"], [data-slot*="right"]')) return 0
+
+    var parent = nav.parentElement
+    var hasWorkspacesSibling = Boolean(
+      parent && typeof parent.querySelector === 'function' &&
+      parent.querySelector('[data-slot="sidebar.workspaces"]')
+    )
+    var inScrollport = Boolean(nav.closest && nav.closest('[data-sidebar-scrollport]'))
+    if (hasWorkspacesSibling && inScrollport) return 4
+    if (hasWorkspacesSibling) return 3
+    if (inScrollport) return 2
+    if (nav.closest && nav.closest('[data-slot="sidebar"], aside, [class*="sidebar"], [class*="Sidebar"]')) return 1
+    return 0
+  }
+
+  /**
+   * Find the left sidebar panel-list <nav> and the "More / 更多" anchor child directly inside it.
+   * Strictly restricts candidates to verified sidebar <nav> elements before matching More.
+   */
+  function findSidebarInsertionPoint() {
+    var navs = document.querySelectorAll('nav')
+    var best = null
+    var bestScore = 0
+
+    for (var i = 0; i < navs.length; i++) {
+      var nav = navs[i]
+      var baseScore = sidebarNavConfidence(nav)
+      if (baseScore === 0) continue
+
+      var moreBtn = nav.querySelector('button[aria-haspopup="menu"]:not(.dsh-aw-trigger)')
+      if (moreBtn) {
+        var anchor = moreBtn
+        while (anchor && anchor.parentElement !== nav) anchor = anchor.parentElement
+        if (anchor && anchor.parentElement === nav) {
+          var score = baseScore * 10 + 5
+          if (score > bestScore) {
+            bestScore = score
+            best = { nav: nav, beforeNode: anchor, refBtn: moreBtn }
+          }
+          continue
+        }
+      }
+
+      var siblingBtn = nav.querySelector('button:not(.dsh-aw-trigger)')
+      if (siblingBtn) {
+        var fallbackScore = baseScore * 10
+        if (fallbackScore > bestScore) {
+          bestScore = fallbackScore
+          best = { nav: nav, beforeNode: null, refBtn: siblingBtn }
+        }
+      }
+    }
+
+    return best
+  }
+
+  function syncEntryGeometry(refBtn) {
+    if (!entryWrap || !triggerBtn) return
+    var nav = entryWrap.parentElement
+    if (!nav) return
+
+    var sampleBtn = refBtn || nav.querySelector('button[aria-haspopup="menu"]:not(.dsh-aw-trigger)') || nav.querySelector('button:not(.dsh-aw-trigger)')
+    var navWidth = nav.getBoundingClientRect ? nav.getBoundingClientRect().width : 0
+    var collapsed = navWidth > 0 && navWidth < 100
+
+    if (!collapsed && sampleBtn) {
+      var sampleText = (sampleBtn.textContent || '').trim()
+      var sampleWidth = sampleBtn.getBoundingClientRect ? sampleBtn.getBoundingClientRect().width : 0
+      if (sampleText.length === 0 && sampleWidth > 0 && sampleWidth <= 48) {
+        collapsed = true
+      }
+    }
+
+    isCollapsed = collapsed
+    entryWrap.classList.toggle('dsh-aw-collapsed', collapsed)
+
+    if (sampleBtn && typeof window.getComputedStyle === 'function') {
+      var cs = window.getComputedStyle(sampleBtn)
+      if (!collapsed && cs) {
+        triggerBtn.style.height = cs.height || ''
+        triggerBtn.style.paddingLeft = cs.paddingLeft || ''
+        triggerBtn.style.paddingRight = cs.paddingRight || ''
+        triggerBtn.style.gap = cs.gap || ''
+        triggerBtn.style.borderRadius = cs.borderRadius || ''
+        triggerBtn.style.fontSize = cs.fontSize || ''
+        triggerBtn.style.fontWeight = cs.fontWeight || ''
+        triggerBtn.style.lineHeight = cs.lineHeight || ''
+      } else {
+        triggerBtn.style.height = ''
+        triggerBtn.style.paddingLeft = ''
+        triggerBtn.style.paddingRight = ''
+        triggerBtn.style.gap = ''
+        triggerBtn.style.borderRadius = ''
+        triggerBtn.style.fontSize = ''
+        triggerBtn.style.fontWeight = ''
+        triggerBtn.style.lineHeight = ''
+      }
+    }
+
+    var iconSize = collapsed ? 18 : 16
+    var currentSvg = glyphSpan && glyphSpan.firstChild
+    if (!currentSvg || currentSvg.getAttribute('width') !== String(iconSize)) {
+      renderTriggerIcon(iconSize)
+    }
+  }
+
+  function renderTriggerIcon(size) {
+    if (!glyphSpan) return
+    var activeMode = (currentState.state === 'countdown' || currentState.state === 'fired') && currentState.countdownMode
+      ? currentState.countdownMode
+      : currentState.mode
+    var info = MODE_MAP[activeMode]
+    var iconKind = (info && activeMode !== 'off') ? info.icon : 'power'
+    glyphSpan.textContent = ''
+    glyphSpan.appendChild(createSvg(iconKind, size || (isCollapsed ? 18 : 16)))
+  }
+
+  function attachToSidebar() {
+    attachTimer = null
+    if (tornDown) return
+    var target = findSidebarInsertionPoint()
+    if (!target || !target.nav) return
+
+    buildSidebarEntry()
+    var nav = target.nav
+    var beforeNode = target.beforeNode
+
+    if (beforeNode) {
+      if (entryWrap.parentElement !== nav || entryWrap.nextElementSibling !== beforeNode) {
+        nav.insertBefore(entryWrap, beforeNode)
+      }
+    } else if (entryWrap.parentElement !== nav) {
+      nav.appendChild(entryWrap)
+    }
+
+    if (typeof ResizeObserver === 'function' && observedNav !== nav) {
+      if (navResizeObserver) navResizeObserver.disconnect()
+      navResizeObserver = new ResizeObserver(function () {
+        if (tornDown) return
+        syncEntryGeometry()
+        if (menuOpen) positionMenu()
+      })
+      navResizeObserver.observe(nav)
+      observedNav = nav
+    }
+
+    syncEntryGeometry(target.refBtn)
+    renderState()
+  }
+
+  function scheduleAttach() {
+    if (tornDown || attachTimer !== null) return
+    attachTimer = window.setTimeout(attachToSidebar, 50)
+  }
+
+  function showToast(title, reason, tone) {
+    if (!noteEl) return
+    noteEl.className = 'dsh-aw-toast ' + (tone || 'warn') + ' show'
+    noteEl.querySelector('.t').textContent = title
+    noteEl.querySelector('.b').textContent = reason
+    window.clearTimeout(noteTimer)
+    noteTimer = window.setTimeout(function () {
+      if (noteEl) noteEl.classList.remove('show')
+    }, 7000)
+  }
+
+  function renderState() {
+    if (tornDown) return
+    var s = currentState
+    var activeMode = (s.state === 'countdown' || s.state === 'fired') && s.countdownMode ? s.countdownMode : s.mode
+    var modeInfo = MODE_MAP[activeMode] || MODE_MAP.off
+    var remain = s.state === 'countdown' ? Math.max(0, Math.ceil(((s.deadline || 0) - Date.now()) / 1000)) : 0
+    if (s.lastError && s.lastError.at && s.lastError.at !== lastErrorShownAt && (Date.now() - s.lastError.at) < 15000) {
+      lastErrorShownAt = s.lastError.at
+      if (s.lastError.op === 'cancel') {
+        cancelFailureText = s.lastError.message
+      } else {
+        showToast('电源操作执行失败', s.lastError.message, 'danger')
+      }
+    }
+
+    var hasPendingOsRisk = s.state === 'countdown' || s.osScheduleState === 'scheduled'
+    var activeErrorText = cancelFailureText || (pollFailureCount >= 2 && hasPendingOsRisk
+      ? '与宿主连接中断，系统可能仍计划执行电源操作；请重试取消或在终端执行 shutdown /a'
+      : '')
+
+    if (triggerBtn && titleSpan && statusDot) {
+      triggerBtn.classList.toggle('dsh-aw-armed', s.mode !== 'off' && s.state === 'idle')
+      triggerBtn.classList.toggle('dsh-aw-countdown', s.state === 'countdown' || s.state === 'fired')
+
+      if (s.state === 'countdown') {
+        titleSpan.textContent = remain > 0 ? remain + 's 后' + modeInfo.shortLabel : '正在' + modeInfo.shortLabel + '…'
+        triggerBtn.title = '任务已完成，' + (remain > 0 ? remain + ' 秒后' + modeInfo.shortLabel : '正在执行' + modeInfo.shortLabel)
+        statusDot.className = 'dsh-aw-dot countdown'
+      } else if (s.state === 'fired') {
+        titleSpan.textContent = '正在' + modeInfo.shortLabel + '…'
+        triggerBtn.title = '正在执行' + modeInfo.shortLabel
+        statusDot.className = 'dsh-aw-dot countdown'
+      } else if (s.mode !== 'off') {
+        titleSpan.textContent = modeInfo.label
+        triggerBtn.title = modeInfo.label + '（已开启，点击切换或关闭）'
+        statusDot.className = 'dsh-aw-dot on'
+      } else {
+        titleSpan.textContent = '下班助手'
+        triggerBtn.title = '下班助手：任务完成后自动电源操作（未开启）'
+        statusDot.className = 'dsh-aw-dot'
+      }
+      renderTriggerIcon(isCollapsed ? 18 : 16)
+    }
+
+    if (menuEl) {
+      var items = menuEl.querySelectorAll('.dsh-aw-item[data-mode]')
+      for (var i = 0; i < items.length; i++) {
+        var itemMode = items[i].getAttribute('data-mode')
+        var selected = itemMode === s.mode
+        items[i].classList.toggle('active', selected)
+        items[i].setAttribute('aria-checked', selected ? 'true' : 'false')
+      }
+
+      var toggle = menuEl.querySelector('[data-dsh-aw-only-success]')
+      if (toggle) toggle.setAttribute('aria-checked', s.onlyOnSuccess ? 'true' : 'false')
+
+      var layoutChanged = false
+      if (menuCountdownEl) {
+        var wasCd = menuCountdownEl.classList.contains('show')
+        var showCd = s.state === 'countdown' || (s.state === 'fired' && s.osScheduleState === 'scheduled')
+        menuCountdownEl.classList.toggle('show', showCd)
+        if (showCd) {
+          menuCountdownEl.querySelector('.dsh-aw-menu-cd-text').textContent =
+            remain > 0 ? remain + ' 秒后' + modeInfo.shortLabel : '即将' + modeInfo.shortLabel
+        }
+        if (wasCd !== showCd) layoutChanged = true
+      }
+
+      if (menuErrEl) {
+        var wasErr = menuErrEl.classList.contains('show')
+        menuErrEl.textContent = activeErrorText
+        menuErrEl.classList.toggle('show', Boolean(activeErrorText))
+        if (wasErr !== Boolean(activeErrorText)) layoutChanged = true
+      }
+
+      if (layoutChanged && menuOpen) positionMenu()
+
+      if (menuFooterEl) {
+        var statusText = s.mode === 'off'
+          ? '当前未开启'
+          : '已武装：' + modeInfo.label + '（倒计时 ' + s.countdownSec + 's）'
+        var activeDesc = s.agentsAvailable === false ? '未知' : String(s.activeCount || 0)
+        menuFooterEl.textContent = statusText + ' · 活跃会话 ' + activeDesc
+      }
+    }
+
+    if (bannerEl) {
+      var bannerCancelBtn = bannerEl.querySelector('.dsh-aw-cancel-btn')
+      if (s.state === 'countdown') {
+        bannerEl.querySelector('.t').textContent = '任务已完成'
+        bannerEl.querySelector('.b').textContent =
+          remain > 0 ? remain + ' 秒后自动' + modeInfo.shortLabel : '正在执行' + modeInfo.shortLabel + '…'
+        bannerCancelBtn.style.display = 'inline-block'
+        bannerCancelBtn.textContent = cancelFailureText ? '重试取消' : ('取消' + modeInfo.shortLabel)
+        bannerEl.classList.add('show')
+      } else if (s.state === 'fired') {
+        bannerEl.querySelector('.t').textContent = '正在执行' + modeInfo.shortLabel
+        bannerEl.querySelector('.b').textContent =
+          (activeMode === 'shutdown' || activeMode === 'restart')
+            ? (cancelFailureText ? '取消指令失败，系统仍计划执行' + modeInfo.shortLabel : '系统指令已生效，无法取消')
+            : '正在向系统发送' + modeInfo.shortLabel + '指令…'
+        bannerCancelBtn.style.display = (s.osScheduleState === 'scheduled' && cancelFailureText) ? 'inline-block' : 'none'
+        bannerCancelBtn.textContent = '重试取消'
+        bannerEl.classList.add('show')
+      } else {
+        bannerEl.classList.remove('show')
+      }
+
+      if (bannerErrEl) {
+        bannerErrEl.textContent = activeErrorText
+        bannerErrEl.classList.toggle('show', Boolean(activeErrorText))
+      }
+    }
+
+    if (s.lastSkip && s.lastSkip.at && s.lastSkip.at !== lastSkipShownAt && (Date.now() - s.lastSkip.at) < 8000) {
+      lastSkipShownAt = s.lastSkip.at
+      showToast('已跳过自动操作', s.lastSkip.reason, 'warn')
+    }
+  }
+
+  function applyState(next) {
+    if (!next || typeof next !== 'object') return
+    if (next.state === 'idle' && next.osScheduleState !== 'scheduled') {
+      cancelFailureText = ''
+    }
+    currentState = Object.assign({}, currentState, next)
+    renderState()
+  }
+
+  function tick() {
+    if (tornDown) return
+    fetch(BASE + '/state', { cache: 'no-store' })
+      .then(function (r) {
+        if (tornDown) return null
+        if (r.status === 404) {
+          var risky = currentState.state === 'countdown' || currentState.osScheduleState === 'scheduled'
+          if (risky) {
+            pollFailureCount += 1
+            renderState()
+            return null
+          }
+          consecutive404Count += 1
+          if (consecutive404Count >= 3) teardown()
+          return null
+        }
+        consecutive404Count = 0
+        if (!r.ok) {
+          pollFailureCount += 1
+          renderState()
+          return null
+        }
+        return r.json()
+      })
+      .then(function (data) {
+        if (tornDown || !data) return
+        pollFailureCount = 0
+        applyState(data)
+      })
+      .catch(function () {
+        if (tornDown) return
+        pollFailureCount += 1
+        renderState()
+      })
+  }
+
+  function teardown() {
+    if (tornDown) return
+    tornDown = true
+    menuOpen = false
+
+    if (pollInterval !== null) { window.clearInterval(pollInterval); pollInterval = null }
+    if (attachTimer !== null) { window.clearTimeout(attachTimer); attachTimer = null }
+    if (noteTimer !== null) { window.clearTimeout(noteTimer); noteTimer = null }
+    if (bodyObserver) { try { bodyObserver.disconnect() } catch (e) { /* ignore */ } bodyObserver = null }
+    if (navResizeObserver) { try { navResizeObserver.disconnect() } catch (e) { /* ignore */ } navResizeObserver = null }
+    observedNav = null
+
+    document.removeEventListener('pointerdown', onDocumentPointerDown)
+    document.removeEventListener('keydown', onDocumentKeyDown)
+    window.removeEventListener('resize', onWindowResize)
+    window.removeEventListener('scroll', onWindowScroll, true)
+
+    var owned = [entryWrap, menuEl, bannerEl, noteEl, styleEl]
+    for (var i = 0; i < owned.length; i++) {
+      if (owned[i] && owned[i].parentNode) {
+        owned[i].parentNode.removeChild(owned[i])
+      }
+    }
+    entryWrap = triggerBtn = glyphSpan = titleSpan = trailingSpan = statusDot = chevronSpan = null
+    menuEl = menuFooterEl = menuCountdownEl = menuErrEl = bannerEl = bannerErrEl = noteEl = styleEl = null
+    window.__dshAfterworkLoaded = false
+  }
+
+  window.__dshAfterworkTeardown = teardown
+
+  function mount() {
+    if (tornDown) return
+    injectStyles()
+    buildMenuAndToasts()
+    attachToSidebar()
+
+    if (typeof MutationObserver === 'function') {
+      try {
+        bodyObserver = new MutationObserver(function () {
+          if (tornDown) return
+          if (!entryWrap || !entryWrap.isConnected) {
+            scheduleAttach()
+            return
+          }
+          var target = findSidebarInsertionPoint()
+          if (target && target.nav && target.beforeNode) {
+            if (entryWrap.parentElement !== target.nav || entryWrap.nextElementSibling !== target.beforeNode) {
+              scheduleAttach()
+            }
+          }
+        })
+        bodyObserver.observe(document.body, { childList: true, subtree: true })
+      } catch (e) { /* ignore */ }
+    }
+
+    tick()
+    pollInterval = window.setInterval(tick, 1000)
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', mount, { once: true })
+  } else {
+    mount()
+  }
+})()

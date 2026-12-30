@@ -1,0 +1,111 @@
+# dsh-afterwork（下班助手）
+
+> 任务跑完，安心下班 —— DeepSeek Harness 电源收尾插件（零依赖，Windows，适配 DSH `0.4.x` 桌面版与 Web 版）。
+
+跑长任务（批量迁移、代码生成、自动化测试、过夜任务）时，在左侧栏「工作区」上方、「更多」选项之前的 **「下班助手」** 入口点击展开下拉菜单，选好收尾动作；全部任务完成后自动倒计时执行，期间可随时一键取消。
+
+[English](README.en.md)
+
+## 功能亮点
+
+- **原生侧边栏入口 + 下拉菜单**：位于左侧栏工作区上方、「更多」正上方，自动适配展开/折叠窄轨以及浅色/深色/自定义主题
+- **四种完成动作可选**：
+  - **完成后关机**（`shutdown /s /t ...`）
+  - **完成后重启**（`shutdown /r /t ...`）
+  - **完成后休眠**（倒计时结束后 `shutdown /h`）
+  - **完成后锁屏**（倒计时结束后 `rundll32 user32.dll,LockWorkStation`）
+  - **关闭自动操作**
+- **「仅全部成功时执行」实时开关**：下拉菜单内一键切换；开启时若本批次有 root 会话出错则跳过执行并提示，模式保持武装
+- **可取消倒计时与异常保护**：
+  - 全部活跃会话（含子代理与 `inbox` 排队轮次）空闲后进入倒计时，顶部通知卡片与菜单内均实时显示剩余秒数与取消按钮
+  - 倒计时期间有新任务开始 → 自动撤消本次倒计时，模式保持开启；短任务快速结束也会准确重新触发
+  - 点「取消」= 撤消本次倒计时 + 关闭模式；若系统命令或网络取消失败，会明确报错并保留重试按钮
+- **完整适配 DSH `0.4.x` 桌面版与 Web 版**：
+  - 通过 `webserver/index-inject`（支持桌面端 `dsh-app://app` 与新版 Web）+ `webServer.tapIndex`（旧版 Web 兜底）注入前端脚本
+  - 使用 `agents.list()` + `subagents.rootOf()` 精准判定多会话与子代理状态（兼容旧版 `agents.roots()`）
+
+## 安装
+
+桌面版（`desktop` profile）：
+
+```sh
+dsh plugin --profile desktop add dsh-afterwork
+```
+
+Web 版（`web` profile）：
+
+```sh
+dsh plugin --profile web add dsh-afterwork
+```
+
+本地路径安装（开发/调试）：
+
+```sh
+dsh plugin --profile desktop add ./dsh-afterwork
+```
+
+重启 DSH 后生效：左侧栏工作区上方、「更多」选项上面会出现 **「下班助手」** 入口。
+
+## 使用方法
+
+1. 在左侧栏点击 **「下班助手」**（位于「自动化任务」下方、「更多」上方）展开下拉菜单
+2. 选择收尾方式：**完成后关机 / 完成后重启 / 完成后休眠 / 完成后锁屏**，并按需开启或关闭「仅全部成功时执行」
+3. 正常跑任务；侧边栏入口会显示当前已武装的模式与状态圆点
+4. 全部会话空闲（且无排队消息）→ 弹出倒计时通知；倒计时内点「取消」即可终止并关闭模式，不点则到点执行
+
+## 配置
+
+编辑 profile 的 `cordis.patch.yml`（或 设置 > 插件配置）：
+
+```yaml
+- id: dsh-afterwork
+  config:
+    countdownSec: 60      # 倒计时秒数（10–600，默认 60）
+    marginSec: 5          # 系统 shutdown /t 额外余量（0–60，默认 5）
+    onlyOnSuccess: true   # 仅成功时执行（false = 完成即执行，含出错）
+```
+
+## 行为细节
+
+| 项 | 说明 |
+|---|---|
+| 触发时机 | 模式开启后，经历活跃批次且全部会话（含子代理与 inbox 排队轮次）回到空闲 |
+| 成功判定 | 本批次无 root 会话 `agent/error`（仅 `onlyOnSuccess: true` 时），切换模式不丢失同批次错误 |
+| 倒计时 | `countdownSec` 秒，顶部通知卡片与菜单内实时显示，可随时取消 |
+| 关机 / 重启 | 倒计时开始时串行下发 `shutdown /s /t` 或 `/r /t`，取消时等待确认后执行 `shutdown /a` |
+| 休眠 / 锁屏 | 倒计时结束时执行 `shutdown /h` 或 `LockWorkStation`；下发前随时可取消，执行后自动重置为关闭 |
+| 取消方式 | 点击取消按钮（退出模式）/ 倒计时内有新任务开始（保持模式） |
+
+## 运行日志
+
+`$DSH_HOME/dsh-afterwork.log`（记录挂载、模式切换、触发、取消与异常信息）。
+
+## 开发与测试
+
+```sh
+npm test
+```
+
+内置零依赖自动化测试，覆盖 DSH `0.4.x` 注入契约、异步调度/取消竞态、失败退出码恢复、卸载安全保护、并发打断与 mock DOM 侧边栏挂载及键盘无障碍测试。
+
+## 已知限制
+
+- **仅支持 Windows**：依赖 Windows 系统电源命令；其他平台插件保持惰性并记录日志
+- 模式状态保存在内存中：DSH 重启后默认关闭，需重新在侧边栏菜单开启
+- 首次安装后需重启 DSH 桌面端（或刷新 Web 页面）加载注入脚本
+
+## 卸载
+
+```sh
+dsh plugin --profile desktop remove dsh-afterwork
+```
+
+## 致谢与参考
+
+- 初始原型基于 [virggle/dsh-shutdown-after-task](https://github.com/virggle/dsh-shutdown-after-task)（MIT）演进而来
+- 事件挂接参考 [yang040709/dsh-win-toast-notify](https://github.com/yang040709/dsh-win-toast-notify)（MIT）
+- 插件结构参考 [keyiadiannao/dsh-power-button](https://github.com/keyiadiannao/dsh-power-button)（MIT）
+
+## License
+
+MIT

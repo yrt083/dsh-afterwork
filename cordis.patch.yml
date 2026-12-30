@@ -1,0 +1,5 @@
+# dsh-afterwork bundle patch: insert the plugin row over the profile root.
+# The `name` resolves through the profile's node_modules after `dsh plugin add`.
+- insert:
+    - id: dsh-afterwork
+      name: 'dsh-afterwork'
