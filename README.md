@@ -1,10 +1,12 @@
 # dsh-afterwork（下班助手）
 
+[![npm version](https://img.shields.io/npm/v/dsh-afterwork?logo=npm)](https://www.npmjs.com/package/dsh-afterwork)
+
+[English](README.en.md) | 中文
+
 > 任务跑完，安心下班 —— DeepSeek Harness 电源收尾插件（零依赖，Windows，适配 DSH `0.4.x` 桌面版与 Web 版）。
 
 跑长任务（批量迁移、代码生成、自动化测试、过夜任务）时，在左侧栏「工作区」上方、「更多」选项之前的 **「下班助手」** 入口点击展开下拉菜单，选好收尾动作；全部任务完成后自动倒计时执行，期间可随时一键取消。
-
-[English](README.en.md)
 
 ## 功能亮点
 
@@ -23,8 +25,13 @@
 - **完整适配 DSH `0.4.x` 桌面版与 Web 版**：
   - 通过 `webserver/index-inject`（支持桌面端 `dsh-app://app` 与新版 Web）+ `webServer.tapIndex`（旧版 Web 兜底）注入前端脚本
   - 使用 `agents.list()` + `subagents.rootOf()` 精准判定多会话与子代理状态（兼容旧版 `agents.roots()`）
+- **内置版本更新**：已发布至 npm（[`dsh-afterwork`](https://www.npmjs.com/package/dsh-afterwork)），安装后可在 DSH 侧边栏「插件」管理页直接检查更新
 
 ## 安装
+
+### 方式一：从 npm 一键安装（推荐，支持 DSH 内置插件更新）
+
+在 DSH 侧边栏「插件 → 添加插件」中直接输入包名 `dsh-afterwork` 安装，或在终端执行：
 
 桌面版（`desktop` profile）：
 
@@ -38,13 +45,29 @@ Web 版（`web` profile）：
 dsh plugin --profile web add dsh-afterwork
 ```
 
-本地路径安装（开发/调试）：
+> 在 DSH Desktop 内置终端中可直接运行 `dsh plugin add dsh-afterwork`（如未配置默认 profile，请显式指定 `--profile desktop` 或 `--profile web`）。
+
+重启 DSH 后生效：左侧栏工作区上方、「更多」选项上面会出现 **「下班助手」** 入口。
+
+### 方式二：本地源码安装（开发/调试）
 
 ```sh
+git clone https://github.com/yrt083/dsh-afterwork.git
 dsh plugin --profile desktop add ./dsh-afterwork
 ```
 
-重启 DSH 后生效：左侧栏工作区上方、「更多」选项上面会出现 **「下班助手」** 入口。
+### 更新
+
+- **已通过 npm 安装**：打开 DSH 侧边栏「插件」→ 点击 `dsh-afterwork` → 在「版本」区块检查并一键更新到最新版本。
+- **此前通过本地路径或 GitHub 安装**：先在插件管理中卸载旧版（或执行 `dsh plugin --profile desktop remove dsh-afterwork`），再按方式一从 npm 重新安装即可启用内置版本更新。
+
+### 卸载
+
+```sh
+dsh plugin --profile desktop remove dsh-afterwork
+```
+
+也可以直接在 DSH 侧边栏「插件」管理页中禁用或卸载本插件。
 
 ## 使用方法
 
@@ -94,12 +117,6 @@ npm test
 - 模式状态保存在内存中：DSH 重启后默认关闭，需重新在侧边栏菜单开启
 - 首次安装后需重启 DSH 桌面端（或刷新 Web 页面）加载注入脚本
 
-## 卸载
-
-```sh
-dsh plugin --profile desktop remove dsh-afterwork
-```
-
 ## 致谢与参考
 
 - 初始原型基于 [virggle/dsh-shutdown-after-task](https://github.com/virggle/dsh-shutdown-after-task)（MIT）演进而来
@@ -108,4 +125,4 @@ dsh plugin --profile desktop remove dsh-afterwork
 
 ## License
 
-MIT
+[MIT](LICENSE)

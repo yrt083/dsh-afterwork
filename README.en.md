@@ -1,10 +1,12 @@
 # dsh-afterwork
 
+[![npm version](https://img.shields.io/npm/v/dsh-afterwork?logo=npm)](https://www.npmjs.com/package/dsh-afterwork)
+
+English | [中文](README.md)
+
 > Wrap up your tasks and clock out automatically — a zero-dependency Windows power-action plugin for DeepSeek Harness `0.4.x` Desktop & Web.
 
 Running long tasks (migrations, code generation, test suites, overnight jobs)? Open the **Afterwork (下班助手)** dropdown directly above **More / 更多** in the left sidebar, pick your post-task power action, and let Windows shut down, restart, hibernate, or lock once all tasks finish — with a cancellable countdown.
-
-[中文](README.md)
 
 ## Features
 
@@ -21,8 +23,13 @@ Running long tasks (migrations, code generation, test suites, overnight jobs)? O
   - Starting a new task during the countdown automatically cancels the pending action while keeping the mode armed.
   - Serialized command queue eliminates schedule-vs-cancel races, checks process exit codes, surfaces cancel/polling failures with retry controls, and guards disposal.
 - **DSH `0.4.x` Desktop & Web compatible**: injects via `webserver/index-inject` (for Desktop `dsh-app://app` and Web) with `webServer.tapIndex` fallback, and uses `agents.list()` + `subagents.rootOf()` with legacy `agents.roots()` fallback.
+- **Built-in updates via npm**: published on npm as [`dsh-afterwork`](https://www.npmjs.com/package/dsh-afterwork) so you can check and update directly from DSH's Plugins view.
 
 ## Install
+
+### Option 1: Install from npm (Recommended)
+
+In DSH sidebar **Plugins → Add Plugin**, enter `dsh-afterwork`, or install via CLI:
 
 Desktop profile:
 
@@ -36,13 +43,29 @@ Web profile:
 dsh plugin --profile web add dsh-afterwork
 ```
 
-Local path (development):
+> Inside DSH Desktop's built-in terminal you can also run `dsh plugin add dsh-afterwork` (specify `--profile desktop` or `--profile web` if no default profile is configured).
+
+Restart DSH to activate.
+
+### Option 2: Install from local source (Development)
 
 ```sh
+git clone https://github.com/yrt083/dsh-afterwork.git
 dsh plugin --profile desktop add ./dsh-afterwork
 ```
 
-Restart DSH to activate.
+### Update
+
+- **Installed from npm**: open DSH sidebar **Plugins** → select `dsh-afterwork` → check and update in the **Version** section.
+- **Previously installed from local path or GitHub**: uninstall the old copy first (`dsh plugin --profile desktop remove dsh-afterwork`), then reinstall `dsh-afterwork` from npm.
+
+### Uninstall
+
+```sh
+dsh plugin --profile desktop remove dsh-afterwork
+```
+
+You can also disable or uninstall the plugin directly in DSH's **Plugins** panel.
 
 ## Config
 
@@ -66,11 +89,11 @@ Edit your profile's `cordis.patch.yml`:
 npm test
 ```
 
-## Uninstall
+## Known Limitations
 
-```sh
-dsh plugin --profile desktop remove dsh-afterwork
-```
+- **Windows only**: relies on Windows power commands; stays inert with a log entry on other platforms.
+- Armed state is kept in memory: resets to off when DSH restarts.
+- Restart DSH Desktop (or reload the Web UI) after first install so the injected UI script loads.
 
 ## Credits
 
@@ -80,4 +103,4 @@ dsh plugin --profile desktop remove dsh-afterwork
 
 ## License
 
-MIT
+[MIT](LICENSE)
