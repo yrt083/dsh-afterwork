@@ -73,9 +73,7 @@
   var triggerBtn = null
   var glyphSpan = null
   var titleSpan = null
-  var trailingSpan = null
   var statusDot = null
-  var chevronSpan = null
   var menuEl = null
   var menuFooterEl = null
   var menuCountdownEl = null
@@ -137,8 +135,6 @@
       add('path', { d: 'M5.6 5.6l12.8 12.8' })
     } else if (kind === 'check') {
       add('path', { d: 'M5 12.5l4.5 4.5L19 7.5' })
-    } else if (kind === 'chevron') {
-      add('path', { d: 'M6 9l6 6 6-6' })
     }
     return svg
   }
@@ -191,15 +187,11 @@
       '.dsh-aw-trigger.dsh-aw-countdown .dsh-aw-glyph{color:var(--dsw-alias-state-error-primary,#ef4444);}',
       '.dsh-aw-glyph{flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--dsw-alias-menu-icon,currentColor);}',
       '.dsh-aw-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
-      '.dsh-aw-trailing{flex:none;display:inline-flex;align-items:center;gap:6px;margin-left:auto;}',
-      '.dsh-aw-dot{width:7px;height:7px;border-radius:999px;display:none;flex:none;}',
+      '.dsh-aw-dot{width:7px;height:7px;border-radius:999px;display:none;flex:none;margin-left:auto;}',
       '.dsh-aw-dot.on{display:inline-block;background:var(--dsw-alias-state-warn-primary,#eab308);box-shadow:0 0 0 2px rgba(234,179,8,.22);}',
       '.dsh-aw-dot.countdown{display:inline-block;background:var(--dsw-alias-state-error-primary,#ef4444);box-shadow:0 0 0 2px rgba(239,68,68,.25);}',
-      '.dsh-aw-chevron{display:inline-flex;align-items:center;justify-content:center;opacity:.55;transition:transform .16s ease,opacity .14s ease;}',
-      '.dsh-aw-trigger:hover .dsh-aw-chevron,.dsh-aw-trigger[aria-expanded="true"] .dsh-aw-chevron{opacity:.9;}',
-      '.dsh-aw-trigger[aria-expanded="true"] .dsh-aw-chevron{transform:rotate(180deg);}',
       '.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-trigger{width:36px;height:36px;min-height:36px;padding:0;justify-content:center;margin:0 auto;}',
-      '.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-title,.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-trailing{display:none;}',
+      '.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-title,.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-dot{display:none;}',
       '.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-trigger.dsh-aw-armed::after,',
       '.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-trigger.dsh-aw-countdown::after{',
       'content:"";position:absolute;right:6px;top:6px;width:6px;height:6px;border-radius:999px;background:var(--dsw-alias-state-warn-primary,#eab308);}',
@@ -344,16 +336,11 @@
 
     titleSpan = makeEl('span', 'dsh-aw-title', '下班助手')
 
-    trailingSpan = makeEl('span', 'dsh-aw-trailing')
     statusDot = makeEl('span', 'dsh-aw-dot')
-    chevronSpan = makeEl('span', 'dsh-aw-chevron')
-    chevronSpan.appendChild(createSvg('chevron', 13))
-    trailingSpan.appendChild(statusDot)
-    trailingSpan.appendChild(chevronSpan)
 
     triggerBtn.appendChild(glyphSpan)
     triggerBtn.appendChild(titleSpan)
-    triggerBtn.appendChild(trailingSpan)
+    triggerBtn.appendChild(statusDot)
 
     triggerBtn.addEventListener('click', function (ev) {
       ev.stopPropagation()
@@ -941,7 +928,7 @@
         owned[i].parentNode.removeChild(owned[i])
       }
     }
-    entryWrap = triggerBtn = glyphSpan = titleSpan = trailingSpan = statusDot = chevronSpan = null
+    entryWrap = triggerBtn = glyphSpan = titleSpan = statusDot = null
     menuEl = menuFooterEl = menuCountdownEl = menuErrEl = bannerEl = bannerErrEl = noteEl = styleEl = null
     window.__dshAfterworkLoaded = false
   }

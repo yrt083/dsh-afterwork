@@ -1188,6 +1188,7 @@ async function runTests() {
 
     // Keyboard navigation: open menu -> focuses active item -> ArrowDown moves focus -> Escape restores trigger focus
     const trigger = entry.querySelector('.dsh-aw-trigger')
+    assert.strictEqual(entry.querySelector('.dsh-aw-chevron'), null, 'trigger should not render a dropdown chevron')
     trigger.dispatchEvent({ type: 'click' })
     const menu = doc.querySelector('.dsh-aw-menu')
     assert.ok(menu.classList.contains('open'))
