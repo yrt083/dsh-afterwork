@@ -1131,16 +1131,18 @@ async function runTests() {
     doc.body.appendChild(header)
 
     // Build the actual DSH sidebar scrollport with panel-list <nav> + workspaces sibling
-    function createSidebar() {
+    function createSidebar(panelRowClass) {
       const scrollport = doc.createElement('div')
       scrollport.setAttribute('data-sidebar-scrollport', '')
       const nav = doc.createElement('nav')
       const row1 = doc.createElement('div')
       const btn1 = doc.createElement('button')
+      if (panelRowClass) btn1.className = panelRowClass
       btn1.textContent = '自动化任务'
       row1.appendChild(btn1)
       const moreAnchor = doc.createElement('div')
       const moreBtn = doc.createElement('button')
+      if (panelRowClass) moreBtn.className = panelRowClass
       moreBtn.setAttribute('aria-haspopup', 'menu')
       moreBtn.textContent = '更多'
       moreAnchor.appendChild(moreBtn)
@@ -1157,7 +1159,7 @@ async function runTests() {
       return { scrollport, nav, moreAnchor, moreBtn }
     }
 
-    const sb1 = createSidebar()
+    const sb1 = createSidebar('wtg9ga_panelRow')
     doc.body.appendChild(sb1.scrollport)
 
     const sandbox = {
@@ -1189,6 +1191,14 @@ async function runTests() {
     // Keyboard navigation: open menu -> focuses active item -> ArrowDown moves focus -> Escape restores trigger focus
     const trigger = entry.querySelector('.dsh-aw-trigger')
     assert.strictEqual(entry.querySelector('.dsh-aw-chevron'), null, 'trigger should not render a dropdown chevron')
+    assert.ok(trigger.classList.contains('wtg9ga_panelRow'), 'trigger should mirror native More panelRow class')
+    assert.strictEqual(trigger.style.fontSize, '', 'native class mirroring should not stamp stale inline fontSize')
+    assert.strictEqual(trigger.style.fontWeight, '', 'native class mirroring should not stamp stale inline fontWeight')
+    assert.strictEqual(trigger.style.lineHeight, '', 'native class mirroring should not stamp stale inline lineHeight')
+    const injectedCss = doc.getElementById('dsh-aw-styles').textContent
+    assert.ok(injectedCss.includes(':where(.dsh-aw-trigger){'), 'fallback trigger CSS should use zero-specificity :where()')
+    assert.ok(injectedCss.includes('.dsh-aw-glyph{flex:none;display:inline-flex;align-items:center;justify-content:center;color:currentColor;}'), 'sidebar glyph should inherit primary ink like native More')
+    assert.ok(injectedCss.includes('font-family:var(--dsw-font-family,'), 'menu and toast should consume --dsw-font-family')
     trigger.dispatchEvent({ type: 'click' })
     const menu = doc.querySelector('.dsh-aw-menu')
     assert.ok(menu.classList.contains('open'))
@@ -1199,15 +1209,33 @@ async function runTests() {
     assert.ok(!menu.classList.contains('open'))
     assert.strictEqual(doc.activeElement, trigger, 'Escape should restore focus to trigger')
 
-    // Simulate sidebar replacement by React -> observer re-attaches directly above new More anchor
+    // Simulate sidebar replacement by React -> observer re-attaches directly above new More anchor & updates mirrored classes
     doc.body.removeChild(sb1.scrollport)
-    const sb2 = createSidebar()
+    const sb2 = createSidebar('nextHash_panelRow')
     doc.body.appendChild(sb2.scrollport)
     dom.triggerMutations()
     dom.flushTimeouts()
     const reattached = sb2.nav.querySelector('[data-dsh-aw-entry]')
     assert.ok(reattached, 'entry should re-attach when sidebar nav is replaced')
     assert.strictEqual(reattached.nextElementSibling, sb2.moreAnchor)
+    assert.ok(!trigger.classList.contains('wtg9ga_panelRow'), 'stale mirrored class should be removed on re-attach')
+    assert.ok(trigger.classList.contains('nextHash_panelRow'), 'new native class should be mirrored on re-attach')
+
+    // When a host More button has no classes, fall back to computed-style geometry sync
+    doc.body.removeChild(sb2.scrollport)
+    const sbFallback = createSidebar('')
+    doc.body.appendChild(sbFallback.scrollport)
+    dom.triggerMutations()
+    dom.flushTimeouts()
+    assert.ok(!trigger.classList.contains('nextHash_panelRow'), 'removed native class should clear mirrored classes')
+    assert.strictEqual(trigger.style.fontSize, '14px', 'classless host button should fall back to computed-style fontSize')
+    // Restore sb2 for the remaining assertions
+    doc.body.removeChild(sbFallback.scrollport)
+    doc.body.appendChild(sb2.scrollport)
+    dom.triggerMutations()
+    dom.flushTimeouts()
+    assert.ok(trigger.classList.contains('nextHash_panelRow'))
+    assert.strictEqual(trigger.style.fontSize, '', 'switching back to native class should clear fallback inline styles')
 
     // Failed cancel surfaces visible error & keeps countdown retry button
     const bannerCancel = doc.querySelector('.dsh-aw-toast.danger .dsh-aw-cancel-btn')
