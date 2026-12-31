@@ -18,6 +18,7 @@
  */
 'use strict'
 const assert = require('node:assert')
+const { spawnSync } = require('node:child_process')
 const { EventEmitter } = require('node:events')
 const fs = require('node:fs')
 const path = require('node:path')
@@ -43,7 +44,7 @@ function deferred() {
   return { promise, resolve, reject }
 }
 
-function flushMicrotasks(n = 8) {
+function flushMicrotasks(n = 16) {
   let p = Promise.resolve()
   for (let i = 0; i < n; i++) p = p.then(() => undefined)
   return p
@@ -137,11 +138,30 @@ function createHarness(opts = {}) {
       listeners.get(event).add(fn)
       return () => listeners.get(event).delete(fn)
     },
-    setTimeout(fn, ms) {
-      const item = { fn, ms, cleared: false }
-      timers.push(item)
-      return () => { item.cleared = true }
-    },
+  }
+
+  // Simulate Cordis 4.x strict inject guard for `@deepseek-ai/cordis-plugin-timer` mixins:
+  // reading `ctx.setTimeout` (even `typeof ctx.setTimeout`) throws unless `std:timer` is injected.
+  for (const prop of ['setTimeout', 'setInterval', 'timeout', 'interval', 'throttle', 'debounce', 'std:timer']) {
+    Object.defineProperty(ctx, prop, {
+      enumerable: true,
+      get() {
+        throw new Error('cannot get property "std:timer" without inject')
+      },
+    })
+  }
+
+  function fakeSetTimeout(fn, ms) {
+    const item = { fn, ms, cleared: false }
+    timers.push(item)
+    return () => { item.cleared = true }
+  }
+
+  function apply(rawConfig, runtimeOpts = {}) {
+    return plugin._applyWithOptions(ctx, rawConfig, {
+      setTimeout: fakeSetTimeout,
+      ...runtimeOpts,
+    })
   }
 
   function emit(event, ...args) {
@@ -188,7 +208,7 @@ function createHarness(opts = {}) {
 
   function setAgentsBehavior(mode) { agentsBehavior = mode }
 
-  return { ctx, routes, taps, spawned, timers, emit, callRoute, flushNextTimer, setAgentsBehavior }
+  return { ctx, routes, taps, spawned, timers, emit, callRoute, flushNextTimer, setAgentsBehavior, setTimeout: fakeSetTimeout, apply }
 }
 
 // ---------- Lightweight DOM harness to test ui.js directly ----------
@@ -483,6 +503,21 @@ function createMockDom(fetchImpl) {
       observe(target, opts) { this.active = true; this.target = target; this.opts = opts || {} }
       disconnect() { this.active = false; this.target = null }
     },
+    AbortController: class {
+      constructor() {
+        const listeners = []
+        this.signal = {
+          aborted: false,
+          addEventListener(type, fn) { if (type === 'abort') listeners.push(fn) },
+        }
+        this._listeners = listeners
+      }
+      abort() {
+        if (this.signal.aborted) return
+        this.signal.aborted = true
+        for (const fn of [...this._listeners]) fn()
+      }
+    },
   }
 
   function triggerMutations() {
@@ -520,7 +555,7 @@ async function runTests() {
   // 0. Non-win32 platform stays inert
   {
     const h = createHarness()
-    const disposer = plugin._applyWithOptions(h.ctx, {}, { platform: 'linux' })
+    const disposer = h.apply({}, { platform: 'linux' })
     assert.strictEqual(disposer, undefined)
     assert.strictEqual(h.routes.size, 0)
   }
@@ -529,7 +564,7 @@ async function runTests() {
   {
     const rootA = { id: 'root-a', status: 'idle', inbox: { nextTurn: [], nextStep: [] } }
     const h = createHarness({ agents: [rootA] })
-    const dispose = plugin._applyWithOptions(h.ctx, { countdownSec: 30, marginSec: 5 }, { platform: 'win32' })
+    const dispose = h.apply({ countdownSec: 30, marginSec: 5 }, { platform: 'win32' })
     assert.strictEqual(typeof dispose, 'function')
 
     const table = []
@@ -596,7 +631,7 @@ async function runTests() {
         return Promise.resolve(cmd + '.exe')
       },
     })
-    const dispose = plugin._applyWithOptions(h.ctx, { countdownSec: 60, marginSec: 5 }, { platform: 'win32' })
+    const dispose = h.apply({ countdownSec: 60, marginSec: 5 }, { platform: 'win32' })
 
     await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
     rootA.status = 'idle'
@@ -625,7 +660,7 @@ async function runTests() {
         return { done: Promise.resolve({ exitCode: 0, signal: null }) }
       },
     })
-    const dispose = plugin._applyWithOptions(h.ctx, { countdownSec: 60, marginSec: 5 }, { platform: 'win32' })
+    const dispose = h.apply({ countdownSec: 60, marginSec: 5 }, { platform: 'win32' })
 
     await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
     rootA.status = 'idle'
@@ -661,7 +696,7 @@ async function runTests() {
         return { done: Promise.resolve({ exitCode: nextExit, signal: null, stderr: 'access denied' }) }
       },
     })
-    const dispose = plugin._applyWithOptions(h.ctx, { countdownSec: 20, marginSec: 5 }, { platform: 'win32' })
+    const dispose = h.apply({ countdownSec: 20, marginSec: 5 }, { platform: 'win32' })
 
     await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
     rootA.status = 'idle'
@@ -708,7 +743,7 @@ async function runTests() {
     const rootA = { id: 'root-a', status: 'idle' }
     const rootB = { id: 'root-b', status: 'running' }
     const h = createHarness({ agents: [rootA] })
-    const dispose = plugin._applyWithOptions(h.ctx, { countdownSec: 20 }, { platform: 'win32' })
+    const dispose = h.apply({ countdownSec: 20 }, { platform: 'win32' })
 
     // Arm while idle -> stray idle event must NOT trigger shutdown
     await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
@@ -759,7 +794,7 @@ async function runTests() {
         return { done: Promise.resolve({ exitCode: 0, signal: null }) }
       },
     })
-    const dispose = plugin._applyWithOptions(h.ctx, { countdownSec: 20, marginSec: 5 }, { platform: 'win32' })
+    const dispose = h.apply({ countdownSec: 20, marginSec: 5 }, { platform: 'win32' })
 
     await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
     rootA.status = 'idle'
@@ -799,7 +834,7 @@ async function runTests() {
         return { done: Promise.resolve({ exitCode: 0, signal: null }) }
       },
     })
-    const dispose = plugin._applyWithOptions(h.ctx, { countdownSec: 20, marginSec: 5 }, { platform: 'win32' })
+    const dispose = h.apply({ countdownSec: 20, marginSec: 5 }, { platform: 'win32' })
 
     await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
     // Task A finishes -> schedules shutdown #1
@@ -824,7 +859,7 @@ async function runTests() {
 
     // Now /a finishes -> replacement countdown MUST start automatically!
     abortDef.resolve({ exitCode: 0, signal: null })
-    await flushMicrotasks(12)
+    await flushMicrotasks(24)
     assert.strictEqual(h.spawned.length, 3, 'replacement shutdown must schedule after intervening short task')
     assert.deepStrictEqual(h.spawned[2].argv, ['shutdown.exe', '/s', '/t', '25'])
     const st = (await h.callRoute('/api/dsh-afterwork/state')).json()
@@ -857,7 +892,7 @@ async function runTests() {
         return { done: Promise.resolve({ exitCode: 0, signal: null }) }
       },
     })
-    const dispose = plugin._applyWithOptions(h.ctx, { countdownSec: 20, marginSec: 5 }, { platform: 'win32' })
+    const dispose = h.apply({ countdownSec: 20, marginSec: 5 }, { platform: 'win32' })
 
     await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
     agents[0].status = 'idle'
@@ -892,7 +927,7 @@ async function runTests() {
       const res = await manualPromise
       assert.strictEqual(res.status, 200, `${scenario.name}: manual action should succeed`)
     }
-    await flushMicrotasks(12)
+    await flushMicrotasks(24)
 
     const st = (await h.callRoute('/api/dsh-afterwork/state')).json()
     if (scenario.action) {
@@ -925,7 +960,7 @@ async function runTests() {
         return { done: Promise.resolve({ exitCode: 0, signal: null }) }
       },
     })
-    const dispose = plugin._applyWithOptions(h.ctx, { countdownSec: 20, marginSec: 5 }, { platform: 'win32' })
+    const dispose = h.apply({ countdownSec: 20, marginSec: 5 }, { platform: 'win32' })
 
     await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
     // 1. Task A finishes -> schedules shutdown
@@ -953,7 +988,7 @@ async function runTests() {
     abortDef.resolve({ exitCode: 0, signal: null })
     const cancelRes = await cancelPromise
     assert.strictEqual(cancelRes.status, 200)
-    await flushMicrotasks(12)
+    await flushMicrotasks(24)
     let st = (await h.callRoute('/api/dsh-afterwork/state')).json()
     assert.strictEqual(st.mode, 'off')
     assert.strictEqual(st.state, 'idle')
@@ -962,7 +997,7 @@ async function runTests() {
     // 6. User later arms restart with no new task activity -> MUST remain idle (no stale trigger!)
     const rearmRes = await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'restart' } })
     assert.strictEqual(rearmRes.status, 200)
-    await flushMicrotasks(12)
+    await flushMicrotasks(24)
     st = (await h.callRoute('/api/dsh-afterwork/state')).json()
     assert.strictEqual(st.mode, 'restart')
     assert.strictEqual(st.state, 'idle')
@@ -978,7 +1013,7 @@ async function runTests() {
     const childA = { id: 'child-a', status: 'running', inbox: { nextTurn: [], nextStep: [] } }
     const subagentParents = new Map([[childA, rootA]])
     const h = createHarness({ agents: [rootA, childA], subagentParents })
-    const dispose = plugin._applyWithOptions(h.ctx, { countdownSec: 20, marginSec: 5, onlyOnSuccess: true }, { platform: 'win32' })
+    const dispose = h.apply({ countdownSec: 20, marginSec: 5, onlyOnSuccess: true }, { platform: 'win32' })
 
     await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
 
@@ -1029,7 +1064,7 @@ async function runTests() {
   {
     const rootA = { id: 'root-a', status: 'running' }
     const h = createHarness({ agents: [rootA], failResolve: true, legacyRootsOnly: true, noSubagents: true })
-    const dispose = plugin._applyWithOptions(h.ctx, { countdownSec: 15 }, { platform: 'win32' })
+    const dispose = h.apply({ countdownSec: 15 }, { platform: 'win32' })
 
     // Sleep: countdown is cancellable before spawn
     await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'sleep' } })
@@ -1083,7 +1118,12 @@ async function runTests() {
     h.emit('agent/status', { agent: rootA, status: 'idle' })
     assert.strictEqual(h.flushNextTimer(), true)
     await flushMicrotasks()
-    assert.deepStrictEqual(h.spawned[2].argv, ['rundll32', 'user32.dll,LockWorkStation'])
+    assert.strictEqual(h.spawned[2].argv[0], 'powershell')
+    assert.ok(h.spawned[2].argv.includes('-Command'))
+    const lockCmd = h.spawned[2].argv[h.spawned[2].argv.length - 1]
+    assert.ok(lockCmd.includes('LockWorkStation()'), 'lock command must call Win32 LockWorkStation()')
+    assert.ok(lockCmd.includes('GetLastWin32Error()'), 'lock command must check Win32 error on failure')
+    assert.ok(!lockCmd.includes('"'), 'lock command should avoid embedded double quotes')
 
     await dispose()
   }
@@ -1097,7 +1137,7 @@ async function runTests() {
       agents: [rootA],
       spawn() { return { done: sleepDone.promise } },
     })
-    const dispose = plugin._applyWithOptions(h.ctx, { countdownSec: 15 }, { platform: 'win32' })
+    const dispose = h.apply({ countdownSec: 15 }, { platform: 'win32' })
 
     await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'sleep' } })
     rootA.status = 'idle'
@@ -1137,7 +1177,7 @@ async function runTests() {
       agents: [rootA],
       spawn() { return { done: hibDone.promise } },
     })
-    const dispose = plugin._applyWithOptions(h.ctx, { countdownSec: 15 }, { platform: 'win32' })
+    const dispose = h.apply({ countdownSec: 15 }, { platform: 'win32' })
 
     await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'hibernate' } })
     rootA.status = 'idle'
@@ -1168,7 +1208,7 @@ async function runTests() {
     // H1a: short task starts & finishes during 5s post-sleep reset window -> next arm must stay idle
     const rootA = { id: 'root-a', status: 'running' }
     const h = createHarness({ agents: [rootA] })
-    const dispose = plugin._applyWithOptions(h.ctx, { countdownSec: 15 }, { platform: 'win32' })
+    const dispose = h.apply({ countdownSec: 15 }, { platform: 'win32' })
 
     await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'sleep' } })
     rootA.status = 'idle'
@@ -1206,7 +1246,7 @@ async function runTests() {
       agents: [rootB],
       spawn() { return { done: failDone.promise } },
     })
-    const dispose2 = plugin._applyWithOptions(h2.ctx, { countdownSec: 15 }, { platform: 'win32' })
+    const dispose2 = h2.apply({ countdownSec: 15 }, { platform: 'win32' })
 
     await h2.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'sleep' } })
     rootB.status = 'idle'
@@ -1241,7 +1281,7 @@ async function runTests() {
     // H2a: inbox.nextTurn added during countdown without running event
     const rootA = { id: 'root-a', status: 'running', inbox: { nextTurn: [], nextStep: [] } }
     const h = createHarness({ agents: [rootA] })
-    const dispose = plugin._applyWithOptions(h.ctx, { countdownSec: 15 }, { platform: 'win32' })
+    const dispose = h.apply({ countdownSec: 15 }, { platform: 'win32' })
 
     await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'sleep' } })
     rootA.status = 'idle'
@@ -1275,7 +1315,7 @@ async function runTests() {
       agents: [rootB],
       resolveExecutable() { return resolveDef.promise },
     })
-    const dispose2 = plugin._applyWithOptions(h2.ctx, { countdownSec: 15 }, { platform: 'win32' })
+    const dispose2 = h2.apply({ countdownSec: 15 }, { platform: 'win32' })
 
     await h2.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'sleep' } })
     rootB.status = 'idle'
@@ -1293,7 +1333,7 @@ async function runTests() {
     // H2c: agents.list() fails right before spawn
     const rootC = { id: 'root-c', status: 'running', inbox: { nextTurn: [], nextStep: [] } }
     const h3 = createHarness({ agents: [rootC] })
-    const dispose3 = plugin._applyWithOptions(h3.ctx, { countdownSec: 15 }, { platform: 'win32' })
+    const dispose3 = h3.apply({ countdownSec: 15 }, { platform: 'win32' })
 
     await h3.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'sleep' } })
     rootC.status = 'idle'
@@ -1315,7 +1355,7 @@ async function runTests() {
       agents: [rootA],
       spawn() { return { done: wakeDone.promise } },
     })
-    const dispose = plugin._applyWithOptions(h.ctx, { countdownSec: 15 }, { platform: 'win32', localWatchdogTicks: 3 })
+    const dispose = h.apply({ countdownSec: 15 }, { platform: 'win32', localWatchdogTicks: 3 })
     await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'sleep' } })
     rootA.status = 'idle'
     h.emit('agent/status', { agent: rootA, status: 'idle' })
@@ -1349,7 +1389,7 @@ async function runTests() {
         }
       },
     })
-    const dispose2 = plugin._applyWithOptions(h2.ctx, { countdownSec: 15 }, { platform: 'win32', localWatchdogTicks: 2 })
+    const dispose2 = h2.apply({ countdownSec: 15 }, { platform: 'win32', localWatchdogTicks: 2 })
     await h2.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'sleep' } })
     rootB.status = 'idle'
     h2.emit('agent/status', { agent: rootB, status: 'idle' })
@@ -1380,7 +1420,7 @@ async function runTests() {
         }
       },
     })
-    const dispose3 = plugin._applyWithOptions(h3.ctx, { countdownSec: 15 }, {
+    const dispose3 = h3.apply({ countdownSec: 15 }, {
       platform: 'win32',
       disposeLocalWaitMs: 50,
       localWatchdogTicks: 10,
@@ -1403,7 +1443,7 @@ async function runTests() {
     // Repro A: agents.list() throws right before sleep spawn -> recovers -> switch to shutdown -> stray idle must NOT trigger!
     const rootA = { id: 'root-a', status: 'running' }
     const h = createHarness({ agents: [rootA] })
-    const dispose = plugin._applyWithOptions(h.ctx, { countdownSec: 15 }, { platform: 'win32' })
+    const dispose = h.apply({ countdownSec: 15 }, { platform: 'win32' })
 
     await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'sleep' } })
     rootA.status = 'idle'
@@ -1425,7 +1465,7 @@ async function runTests() {
     //          -> recovers -> user arms shutdown -> duplicate idle must NOT trigger shutdown!
     const rootB = { id: 'root-b', status: 'running' }
     const h2 = createHarness({ agents: [rootB] })
-    const dispose2 = plugin._applyWithOptions(h2.ctx, { countdownSec: 15 }, { platform: 'win32' })
+    const dispose2 = h2.apply({ countdownSec: 15 }, { platform: 'win32' })
 
     await h2.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'sleep' } })
     rootB.status = 'idle'
@@ -1460,7 +1500,7 @@ async function runTests() {
       agents: [rootA],
       resolveExecutable() { return neverResolve.promise },
     })
-    const dispose = plugin._applyWithOptions(h.ctx, { countdownSec: 15 }, { platform: 'win32' })
+    const dispose = h.apply({ countdownSec: 15 }, { platform: 'win32' })
 
     await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'sleep' } })
     rootA.status = 'idle'
@@ -1523,7 +1563,7 @@ async function runTests() {
             }
           },
         })
-        const dispose = plugin._applyWithOptions(h.ctx, { countdownSec: 15 }, {
+        const dispose = h.apply({ countdownSec: 15 }, {
           platform: 'win32',
           localWatchdogTicks: 1,
           localKillConfirmMs: 50,
@@ -1581,7 +1621,7 @@ async function runTests() {
     // Local sleep countdown cancelled by late root error
     const rootA = { id: 'root-a', status: 'running' }
     const h = createHarness({ agents: [rootA] })
-    const dispose = plugin._applyWithOptions(h.ctx, { countdownSec: 15, onlyOnSuccess: true }, { platform: 'win32' })
+    const dispose = h.apply({ countdownSec: 15, onlyOnSuccess: true }, { platform: 'win32' })
 
     await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'sleep' } })
     rootA.status = 'idle'
@@ -1603,7 +1643,7 @@ async function runTests() {
     // OS-scheduled shutdown countdown cancelled via shutdown /a by late root error
     const rootB = { id: 'root-b', status: 'running' }
     const h2 = createHarness({ agents: [rootB] })
-    const dispose2 = plugin._applyWithOptions(h2.ctx, { countdownSec: 15, marginSec: 5, onlyOnSuccess: true }, { platform: 'win32' })
+    const dispose2 = h2.apply({ countdownSec: 15, marginSec: 5, onlyOnSuccess: true }, { platform: 'win32' })
 
     await h2.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
     rootB.status = 'idle'
@@ -1638,7 +1678,7 @@ async function runTests() {
         return { done: Promise.resolve({ exitCode: 0, signal: null }) }
       },
     })
-    const dispose3 = plugin._applyWithOptions(h3.ctx, { countdownSec: 15, marginSec: 5, onlyOnSuccess: true }, { platform: 'win32' })
+    const dispose3 = h3.apply({ countdownSec: 15, marginSec: 5, onlyOnSuccess: true }, { platform: 'win32' })
     await h3.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
     rootC.status = 'idle'
     h3.emit('agent/status', { agent: rootC, status: 'idle' })
@@ -1682,7 +1722,7 @@ async function runTests() {
         return { done: Promise.resolve({ exitCode: 0, signal: null }) }
       },
     })
-    const dispose4 = plugin._applyWithOptions(h4.ctx, { countdownSec: 15, marginSec: 5, onlyOnSuccess: true }, { platform: 'win32' })
+    const dispose4 = h4.apply({ countdownSec: 15, marginSec: 5, onlyOnSuccess: true }, { platform: 'win32' })
     await h4.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
     rootD.status = 'idle'
     h4.emit('agent/status', { agent: rootD, status: 'idle' })
@@ -1719,7 +1759,7 @@ async function runTests() {
         return deferred().promise // would hang forever if /a re-invoked resolveExecutable!
       },
     })
-    const dispose5 = plugin._applyWithOptions(h5.ctx, { countdownSec: 10, marginSec: 0, onlyOnSuccess: true }, { platform: 'win32' })
+    const dispose5 = h5.apply({ countdownSec: 10, marginSec: 0, onlyOnSuccess: true }, { platform: 'win32' })
     await h5.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
     rootE.status = 'idle'
     h5.emit('agent/status', { agent: rootE, status: 'idle' })
@@ -1735,6 +1775,1606 @@ async function runTests() {
     assert.deepStrictEqual(h5.spawned[1].argv, ['shutdown', '/a'])
     await withTimeout(dispose5(), 2000, 'dispose5')
     assert.strictEqual(h5.routes.size, 0)
+  }
+
+  // 7g. Cordis strict `ctx` (uninjected `std:timer` throws) & native setTimeout/clearTimeout regression
+  {
+    const rootA = { id: 'r-strict-1', status: 'running' }
+    const h = createHarness({ agents: [rootA] })
+    // Confirm the test harness itself reproduces Cordis 4.x's exact failure mode
+    assert.throws(() => typeof h.ctx.setTimeout, /cannot get property "std:timer" without inject/)
+
+    // Production default path (no runtimeOpts.setTimeout): must schedule real native timer without touching ctx.setTimeout
+    const disposeNative = plugin._applyWithOptions(h.ctx, { countdownSec: 10 }, { platform: 'win32' })
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'lock' } })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    const stNative = (await h.callRoute('/api/dsh-afterwork/state')).json()
+    assert.strictEqual(stNative.state, 'countdown')
+    assert.strictEqual(stNative.countdownMode, 'lock')
+    // Cancelling must clear the native 10s timer cleanly
+    const cancelNative = await h.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })
+    assert.strictEqual(cancelNative.status, 200)
+    assert.strictEqual(cancelNative.json().state, 'idle')
+    // Re-arming and disposing directly without manual cancel must also clear the native 10s timer cleanly
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'lock' } })
+    rootA.status = 'running'
+    h.emit('agent/status', { agent: rootA, status: 'running' })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    assert.strictEqual((await h.callRoute('/api/dsh-afterwork/state')).json().state, 'countdown')
+    await disposeNative()
+
+    // Real Node timer handle path (non-function handle cleared via clearTimeout) + full lock execution & 5s reset
+    const rootB = { id: 'r-strict-2', status: 'running' }
+    const h2 = createHarness({ agents: [rootB] })
+    let nativeScheduled = 0
+    let nativeCleared = 0
+    const disposeRealHandle = plugin._applyWithOptions(h2.ctx, { countdownSec: 10 }, {
+      platform: 'win32',
+      setTimeout(fn) {
+        nativeScheduled += 1
+        return setTimeout(fn, 15)
+      },
+      clearTimeout(handle) {
+        nativeCleared += 1
+        clearTimeout(handle)
+      },
+    })
+    await h2.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'lock' } })
+    // First test cancel clears a real Node Timeout handle via clearTimeout
+    rootB.status = 'idle'
+    h2.emit('agent/status', { agent: rootB, status: 'idle' })
+    assert.strictEqual(nativeScheduled, 1)
+    await h2.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })
+    assert.strictEqual(nativeCleared, 1, 'cancelling countdown must invoke clearTimeout on Node timer handle')
+
+    // Now re-arm lock and let the real timer fire -> spawns rundll32 -> 5s reset timer fires -> returns to off/idle
+    await h2.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'lock' } })
+    rootB.status = 'running'
+    h2.emit('agent/status', { agent: rootB, status: 'running' })
+    rootB.status = 'idle'
+    h2.emit('agent/status', { agent: rootB, status: 'idle' })
+    const waitDeadline = Date.now() + 1000
+    let stDone = null
+    while (Date.now() < waitDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15))
+      stDone = (await h2.callRoute('/api/dsh-afterwork/state')).json()
+      if (h2.spawned.length === 1 && stDone.state === 'idle' && stDone.mode === 'off') break
+    }
+    assert.strictEqual(h2.spawned.length, 1, 'lock command must spawn when countdown timer fires')
+    assert.strictEqual(h2.spawned[0].argv[0], 'powershell.exe')
+    assert.ok(h2.spawned[0].argv[h2.spawned[0].argv.length - 1].includes('LockWorkStation()'))
+    assert.strictEqual(stDone.state, 'idle')
+    assert.strictEqual(stDone.mode, 'off')
+    assert.strictEqual(stDone.localExecState, 'none')
+    await disposeRealHandle()
+  }
+
+  // 7l. Codex review H1: Active OS countdown monitors queued inbox work & enumeration failures and cancels `/s`
+  {
+    const rootA = { id: 'root-h1a', status: 'running', inbox: { nextTurn: [], nextStep: [] } }
+    const h = createHarness({ agents: [rootA] })
+    const dispose = h.apply({ countdownSec: 20, marginSec: 5 }, { platform: 'win32', osMonitorIntervalMs: 500 })
+
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+    assert.strictEqual(h.spawned.length, 1)
+    assert.deepStrictEqual(h.spawned[0].argv, ['shutdown.exe', '/s', '/t', '25'])
+
+    // Queue inbox work WITHOUT emitting `agent/status: running` -> monitor tick must cancel OS shutdown immediately!
+    rootA.inbox.nextTurn.push({ text: 'queued after schedule' })
+    assert.strictEqual(h.flushNextTimer(), true) // fires osMonitorTimer
+    await flushMicrotasks()
+    assert.strictEqual(h.spawned.length, 2, 'monitor must abort OS schedule when inbox work appears')
+    assert.deepStrictEqual(h.spawned[1].argv, ['shutdown.exe', '/a'])
+    const st1 = (await h.callRoute('/api/dsh-afterwork/state')).json()
+    assert.strictEqual(st1.state, 'idle')
+    assert.strictEqual(st1.osScheduleState, 'none')
+    assert.strictEqual(st1.mode, 'shutdown', 'mode must stay armed after inbox interrupt')
+
+    // Once queued inbox drains and agent goes idle again, countdown re-schedules; then registry failure mid-countdown aborts it
+    rootA.inbox.nextTurn.length = 0
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+    assert.strictEqual(h.spawned.length, 3)
+    assert.deepStrictEqual(h.spawned[2].argv, ['shutdown.exe', '/s', '/t', '25'])
+
+    h.setAgentsBehavior('throw')
+    assert.strictEqual(h.flushNextTimer(), true) // fires osMonitorTimer -> detects enum failure
+    await flushMicrotasks()
+    assert.strictEqual(h.spawned.length, 4, 'monitor must abort OS schedule on registry enumeration failure')
+    assert.deepStrictEqual(h.spawned[3].argv, ['shutdown.exe', '/a'])
+    const st2 = (await h.callRoute('/api/dsh-afterwork/state')).json()
+    assert.strictEqual(st2.state, 'idle')
+    assert.strictEqual(st2.osScheduleState, 'none')
+    assert.strictEqual(st2.mode, 'shutdown')
+    await dispose()
+  }
+
+  // 7m. Codex review H2: Enabling onlyOnSuccess via /config during an active countdown with recorded errors cancels it
+  {
+    const rootA = { id: 'root-h2a', status: 'running' }
+    let abortExit = 0
+    const h = createHarness({
+      agents: [rootA],
+      spawn(spec) {
+        if (spec.argv.includes('/a')) {
+          return { done: Promise.resolve({ exitCode: abortExit, signal: null, stderr: abortExit ? 'denied' : '' }) }
+        }
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    })
+    const dispose = h.apply({ countdownSec: 20, marginSec: 5, onlyOnSuccess: false }, { platform: 'win32' })
+
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    h.emit('agent/error', { agent: rootA })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+    assert.strictEqual(h.spawned.length, 1)
+    assert.strictEqual((await h.callRoute('/api/dsh-afterwork/state')).json().osScheduleState, 'scheduled')
+
+    // Enabling onlyOnSuccess must abort `/s`, keep mode armed, and record lastSkip
+    const cfgOk = await h.callRoute('/api/dsh-afterwork/config', { method: 'POST', body: { onlyOnSuccess: true } })
+    assert.strictEqual(cfgOk.status, 200)
+    assert.strictEqual(h.spawned.length, 2)
+    assert.deepStrictEqual(h.spawned[1].argv, ['shutdown.exe', '/a'])
+    const stOk = cfgOk.json()
+    assert.strictEqual(stOk.onlyOnSuccess, true)
+    assert.strictEqual(stOk.state, 'idle')
+    assert.strictEqual(stOk.osScheduleState, 'none')
+    assert.strictEqual(stOk.mode, 'shutdown')
+    assert.ok(stOk.lastSkip && stOk.lastSkip.reason.includes('1 个'))
+
+    // When `/a` fails while enabling onlyOnSuccess, /config must surface 500 error & preserve retry controls
+    await h.callRoute('/api/dsh-afterwork/config', { method: 'POST', body: { onlyOnSuccess: false } })
+    rootA.status = 'running'
+    h.emit('agent/status', { agent: rootA, status: 'running' })
+    h.emit('agent/error', { agent: rootA })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+    assert.strictEqual(h.spawned.length, 3)
+
+    abortExit = 5
+    const cfgFail = await h.callRoute('/api/dsh-afterwork/config', { method: 'POST', body: { onlyOnSuccess: true } })
+    assert.strictEqual(cfgFail.status, 500)
+    assert.strictEqual(cfgFail.json().ok, false)
+    assert.strictEqual(cfgFail.json().osScheduleState, 'scheduled')
+    assert.strictEqual(cfgFail.json().state, 'countdown')
+
+    abortExit = 0
+    await dispose()
+  }
+
+  // 7n. Codex review H3: Permanently hung `/s` or `/a` process is bounded, enters `uncertain`, and never hangs cancel/dispose
+  {
+    // Part A: hung `/s /t` -> times out -> marks `uncertain` -> queued `/cancel` runs `/a` and reconciles cleanly
+    const rootA = { id: 'root-h3a', status: 'running' }
+    let schedKills = 0
+    const neverSchedDone = deferred()
+    const h = createHarness({
+      agents: [rootA],
+      spawn(spec) {
+        if (spec.argv.includes('/s')) {
+          return {
+            done: neverSchedDone.promise,
+            kill() {
+              schedKills += 1
+              neverSchedDone.resolve({ exitCode: null, signal: 'SIGTERM' })
+              return true
+            },
+          }
+        }
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    })
+    const dispose = h.apply({ countdownSec: 20, marginSec: 5 }, {
+      platform: 'win32',
+      osCommandTimeoutMs: 100,
+      osKillConfirmMs: 50,
+    })
+
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+    assert.strictEqual(h.spawned.length, 1)
+
+    // Queue `/cancel` while `/s` is hung, then flush osCommandTimeoutMs -> terminates hung `/s`, sets `uncertain`, then `/a` runs!
+    const cancelP = h.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })
+    await flushMicrotasks()
+    assert.strictEqual(h.flushNextTimer(), true) // fires osCommandTimeoutMs
+    const cancelRes = await withTimeout(cancelP, 2000, 'cancel after hung /s')
+    assert.strictEqual(schedKills, 1, 'hung /s process should be terminated on timeout')
+    assert.strictEqual(cancelRes.status, 200)
+    assert.strictEqual(cancelRes.json().osScheduleState, 'none')
+    assert.strictEqual(cancelRes.json().mode, 'off')
+    assert.strictEqual(h.spawned.length, 2)
+    assert.deepStrictEqual(h.spawned[1].argv, ['shutdown.exe', '/a'])
+    await dispose()
+
+    // Part B: hung `/a` -> times out -> settles inflightCancel with 500 -> retry `/cancel` succeeds;
+    //         U1: while surviving `/a` handle is still alive (failed kill), replacement OS schedule is blocked until it exits!
+    const rootB = { id: 'root-h3b', status: 'running' }
+    let abortAttempts = 0
+    let abortKills = 0
+    const survivingAbortDone = deferred()
+    const h2 = createHarness({
+      agents: [rootB],
+      spawn(spec) {
+        if (spec.argv.includes('/a')) {
+          abortAttempts += 1
+          if (abortAttempts === 1) {
+            return { done: survivingAbortDone.promise, kill() { abortKills += 1; return false } }
+          }
+          return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+        }
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    })
+    const dispose2 = h2.apply({ countdownSec: 20, marginSec: 5 }, {
+      platform: 'win32',
+      osCommandTimeoutMs: 100,
+      osKillConfirmMs: 50,
+    })
+
+    await h2.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootB.status = 'idle'
+    h2.emit('agent/status', { agent: rootB, status: 'idle' })
+    await flushMicrotasks()
+
+    const firstCancelP = h2.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })
+    await flushMicrotasks()
+    assert.strictEqual(h2.flushNextTimer(), true) // fires osCommandTimeoutMs for hung `/a`
+    const firstCancelRes = await withTimeout(firstCancelP, 2000, 'first cancel after hung /a')
+    assert.strictEqual(abortKills, 1)
+    assert.strictEqual(firstCancelRes.status, 500)
+    assert.strictEqual(firstCancelRes.json().osScheduleState, 'scheduled')
+    assert.strictEqual(firstCancelRes.json().pendingAbortHandleCount, 1)
+
+    // Second cancel must start a fresh `/a` attempt instead of hanging on the first promise!
+    const retryCancelRes = await withTimeout(h2.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' }), 2000, 'retry cancel')
+    assert.strictEqual(retryCancelRes.status, 200)
+    assert.strictEqual(retryCancelRes.json().osScheduleState, 'none')
+    assert.strictEqual(retryCancelRes.json().pendingAbortHandleCount, 1, 'surviving /a handle remains tracked until exit')
+    assert.strictEqual(abortAttempts, 2)
+
+    // U1: Attempting to arm `restart` while surviving `/a` is still running must be blocked with 409 (no `/r` dispatched!)
+    const blockedRestart = await h2.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'restart' } })
+    assert.strictEqual(blockedRestart.status, 409, 'must refuse arming replacement OS schedule while old /a is still alive')
+    assert.strictEqual(blockedRestart.json().mode, 'off')
+    assert.ok(blockedRestart.json().error.includes('shutdown /a'))
+    assert.strictEqual(h2.spawned.length, 3)
+
+    // Once the surviving `/a` finally exits, replacement `restart` can arm and schedule cleanly!
+    survivingAbortDone.resolve({ exitCode: 0, signal: null })
+    await flushMicrotasks()
+    assert.strictEqual((await h2.callRoute('/api/dsh-afterwork/state')).json().pendingAbortHandleCount, 0)
+
+    const okRestart = await h2.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'restart' } })
+    assert.strictEqual(okRestart.status, 200)
+    rootB.status = 'running'
+    h2.emit('agent/status', { agent: rootB, status: 'running' })
+    rootB.status = 'idle'
+    h2.emit('agent/status', { agent: rootB, status: 'idle' })
+    await flushMicrotasks()
+    assert.strictEqual(h2.spawned.length, 4)
+    assert.deepStrictEqual(h2.spawned[3].argv, ['shutdown.exe', '/r', '/t', '25'])
+    await dispose2()
+
+    // Part C (U1): Even when OS mode stays armed (automatic cancel with disarm=false had a surviving `/a`),
+    // a subsequent batch completion must NOT dispatch a replacement `/r` while the old `/a` is still alive!
+    const rootC = { id: 'root-h3c', status: 'running' }
+    let abortC = 0
+    const survivingAutoAbortDone = deferred()
+    const h3 = createHarness({
+      agents: [rootC],
+      spawn(spec) {
+        if (spec.argv.includes('/a')) {
+          abortC += 1
+          if (abortC === 1) return { done: survivingAutoAbortDone.promise, kill() { return false } }
+          return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+        }
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    })
+    const dispose3 = h3.apply({ countdownSec: 20, marginSec: 5 }, {
+      platform: 'win32',
+      osCommandTimeoutMs: 100,
+      osKillConfirmMs: 50,
+    })
+
+    await h3.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'restart' } })
+    rootC.status = 'idle'
+    h3.emit('agent/status', { agent: rootC, status: 'idle' })
+    await flushMicrotasks()
+    assert.strictEqual(h3.spawned.length, 1)
+
+    // New task triggers automatic cancel (`disarm: false`), whose first `/a` hangs & survives
+    rootC.status = 'running'
+    h3.emit('agent/status', { agent: rootC, status: 'running' })
+    await flushMicrotasks()
+    const tAuto = h3.timers.find((t) => !t.cleared && t.ms === 100)
+    assert.ok(tAuto)
+    tAuto.cleared = true
+    tAuto.fn()
+    await flushMicrotasks()
+    assert.strictEqual((await h3.callRoute('/api/dsh-afterwork/state')).json().pendingAbortHandleCount, 1)
+
+    // Another running event retries auto-cancel cleanly (second `/a` exits 0, keeping mode='restart')
+    h3.emit('agent/status', { agent: rootC, status: 'running' })
+    await flushMicrotasks()
+    assert.strictEqual(abortC, 2)
+    assert.strictEqual((await h3.callRoute('/api/dsh-afterwork/state')).json().osScheduleState, 'none')
+
+    // Task completes while first `/a` is STILL surviving -> startCountdown must block dispatching replacement `/r`!
+    rootC.status = 'idle'
+    h3.emit('agent/status', { agent: rootC, status: 'idle' })
+    await flushMicrotasks()
+    const stBlocked = (await h3.callRoute('/api/dsh-afterwork/state')).json()
+    assert.strictEqual(stBlocked.osScheduleState, 'none', 'must not dispatch replacement /r while old /a survives')
+    assert.strictEqual(stBlocked.state, 'idle')
+    assert.ok(stBlocked.lastError && stBlocked.lastError.message.includes('shutdown /a'))
+    assert.strictEqual(h3.spawned.length, 3)
+
+    survivingAutoAbortDone.resolve({ exitCode: 0, signal: null })
+    await flushMicrotasks()
+    await dispose3()
+
+    // Part D (Codex review V1): Rejected `/arm` (409) overlapping an in-flight manual `/cancel` MUST NOT invalidate disarm!
+    const rootD = { id: 'root-v1', status: 'running' }
+    let abortD = 0
+    const survivingAbortD = deferred()
+    const secondAbortD = deferred()
+    const h4 = createHarness({
+      agents: [rootD],
+      spawn(spec) {
+        if (spec.argv.includes('/a')) {
+          abortD += 1
+          if (abortD === 1) return { done: survivingAbortD.promise, kill() { return false } }
+          if (abortD === 2) return { done: secondAbortD.promise }
+          return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+        }
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    })
+    const dispose4 = h4.apply({ countdownSec: 20, marginSec: 5 }, {
+      platform: 'win32',
+      osCommandTimeoutMs: 100,
+      osKillConfirmMs: 50,
+    })
+
+    await h4.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootD.status = 'idle'
+    h4.emit('agent/status', { agent: rootD, status: 'idle' })
+    await flushMicrotasks()
+
+    // First `/disarm` -> first `/a` times out and survives
+    const disarm1P = h4.callRoute('/api/dsh-afterwork/disarm', { method: 'POST' })
+    await flushMicrotasks()
+    const tV1 = h4.timers.find((t) => !t.cleared && t.ms === 100)
+    assert.ok(tV1)
+    tV1.cleared = true
+    tV1.fn()
+    const disarm1Res = await withTimeout(disarm1P, 2000, 'V1 first disarm')
+    assert.strictEqual(disarm1Res.status, 500)
+
+    // Retry `/cancel` (second `/a` kept pending)
+    const retryCancelP = h4.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })
+    await flushMicrotasks()
+    assert.strictEqual(abortD, 2)
+
+    // Overlapping `/arm { mode: 'restart' }` is rejected with HTTP 409 because first `/a` still survives
+    const rejectedArm = await h4.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'restart' } })
+    assert.strictEqual(rejectedArm.status, 409)
+
+    // Now complete second `/a` -> MUST finish with mode='off' (rejected arm must not have invalidated disarmSeq!)
+    secondAbortD.resolve({ exitCode: 0, signal: null })
+    const retryCancelResV1 = await withTimeout(retryCancelP, 2000, 'V1 retry cancel')
+    assert.strictEqual(retryCancelResV1.status, 200)
+    assert.strictEqual(retryCancelResV1.json().mode, 'off', 'V1: rejected 409 arm must not prevent manual disarm from closing mode')
+    assert.strictEqual(retryCancelResV1.json().osScheduleState, 'none')
+
+    // Let original abort exit and run a new task -> must NOT schedule a shutdown!
+    survivingAbortD.resolve({ exitCode: 0, signal: null })
+    await flushMicrotasks()
+    rootD.status = 'running'
+    h4.emit('agent/status', { agent: rootD, status: 'running' })
+    rootD.status = 'idle'
+    h4.emit('agent/status', { agent: rootD, status: 'idle' })
+    await flushMicrotasks()
+    assert.strictEqual(h4.spawned.length, 3, 'V1: subsequent task completion after disarm must not schedule shutdown')
+    await dispose4()
+
+    // Part E (Codex review V2): Surviving abort handle persists across plugin disposal and reapplication on the same host
+    const rootE = { id: 'root-v2', status: 'running' }
+    let abortE = 0
+    const survivingAbortE = deferred()
+    const h5 = createHarness({
+      agents: [rootE],
+      spawn(spec) {
+        if (spec.argv.includes('/a')) {
+          abortE += 1
+          if (abortE === 1) return { done: survivingAbortE.promise, kill() { return false } }
+          return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+        }
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    })
+    const dispose5a = h5.apply({ countdownSec: 20, marginSec: 5 }, {
+      platform: 'win32',
+      osCommandTimeoutMs: 100,
+      osKillConfirmMs: 50,
+    })
+
+    await h5.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootE.status = 'idle'
+    h5.emit('agent/status', { agent: rootE, status: 'idle' })
+    await flushMicrotasks()
+
+    const c1P = h5.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })
+    await flushMicrotasks()
+    const tV2 = h5.timers.find((t) => !t.cleared && t.ms === 100)
+    assert.ok(tV2)
+    tV2.cleared = true
+    tV2.fn()
+    assert.strictEqual((await withTimeout(c1P, 2000, 'V2 cancel1')).status, 500)
+    assert.strictEqual((await h5.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })).status, 200)
+    assert.strictEqual((await h5.callRoute('/api/dsh-afterwork/state')).json().pendingAbortHandleCount, 1)
+
+    // Dispose, evict CommonJS module cache, and reapply plugin on the same host while first `/a` is STILL running!
+    await dispose5a()
+    const indexModulePath = require.resolve('../index.js')
+    delete require.cache[indexModulePath]
+    const reloadedPlugin = require('../index.js')
+    const dispose5b = reloadedPlugin._applyWithOptions(h5.ctx, { countdownSec: 20, marginSec: 5 }, {
+      platform: 'win32',
+      setTimeout: h5.setTimeout,
+      osCommandTimeoutMs: 100,
+      osKillConfirmMs: 50,
+    })
+    assert.strictEqual((await h5.callRoute('/api/dsh-afterwork/state')).json().pendingAbortHandleCount, 1, 'V2: surviving /a must persist across reload')
+    const blockedAfterReload = await h5.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'restart' } })
+    assert.strictEqual(blockedAfterReload.status, 409, 'V2: replacement restart must remain blocked after reload until old /a exits')
+
+    // Once old `/a` exits, reloaded plugin allows arming & scheduling cleanly
+    survivingAbortE.resolve({ exitCode: 0, signal: null })
+    await flushMicrotasks()
+    assert.strictEqual((await h5.callRoute('/api/dsh-afterwork/state')).json().pendingAbortHandleCount, 0)
+    assert.strictEqual((await h5.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'restart' } })).status, 200)
+    await dispose5b()
+
+    // Part F (Codex review W1): Two overlapping OS-mode `/arm` requests waiting on the same surviving `/a`
+    // MUST resolve in arrival order (latest request wins -> `restart` executes `/r`, NOT `shutdown` `/s`)!
+    const rootF = { id: 'root-w1', status: 'running' }
+    let abortF = 0
+    const survivingAbortF = deferred()
+    const killPendingF = deferred()
+    const h6 = createHarness({
+      agents: [rootF],
+      spawn(spec) {
+        if (spec.argv.includes('/a')) {
+          abortF += 1
+          if (abortF === 1) return { done: survivingAbortF.promise, kill() { return killPendingF.promise } }
+          return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+        }
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    })
+    const dispose6 = h6.apply({ countdownSec: 20, marginSec: 5 }, {
+      platform: 'win32',
+      osCommandTimeoutMs: 100,
+      osKillConfirmMs: 50,
+    })
+
+    await h6.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootF.status = 'idle'
+    h6.emit('agent/status', { agent: rootF, status: 'idle' })
+    await flushMicrotasks()
+
+    const cF1P = h6.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })
+    await flushMicrotasks()
+    // Fire osCommandTimeoutMs (100ms), then osKillConfirmMs (50ms) so first `/a` times out & survives
+    const tF1 = h6.timers.find((t) => !t.cleared && t.ms === 100)
+    assert.ok(tF1)
+    tF1.cleared = true
+    tF1.fn()
+    await flushMicrotasks()
+    const tF2 = h6.timers.find((t) => !t.cleared && t.ms === 50)
+    assert.ok(tF2)
+    tF2.cleared = true
+    tF2.fn()
+    assert.strictEqual((await withTimeout(cF1P, 2000, 'W1 cancel1')).status, 500)
+    assert.strictEqual((await h6.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })).status, 200)
+
+    // Overlap two OS-mode `/arm` requests while reaping awaits the same surviving `/a`: shutdown first, then restart!
+    const armShutdownP = h6.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    const armRestartP = h6.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'restart' } })
+    await flushMicrotasks()
+
+    // Now the surviving `/a` exits -> BOTH reap waits complete; latest request (`restart`) MUST win!
+    survivingAbortF.resolve({ exitCode: 0, signal: null })
+    const [resShutdown, resRestart] = await withTimeout(Promise.all([armShutdownP, armRestartP]), 2000, 'W1 overlapping arms')
+    assert.strictEqual(resShutdown.status, 200)
+    assert.strictEqual(resRestart.status, 200)
+    const stW1 = (await h6.callRoute('/api/dsh-afterwork/state')).json()
+    assert.strictEqual(stW1.mode, 'restart', 'W1: latest arriving /arm (restart) must win over earlier shutdown')
+
+    rootF.status = 'running'
+    h6.emit('agent/status', { agent: rootF, status: 'running' })
+    rootF.status = 'idle'
+    h6.emit('agent/status', { agent: rootF, status: 'idle' })
+    await flushMicrotasks()
+    assert.strictEqual(h6.spawned.length, 4)
+    assert.deepStrictEqual(h6.spawned[3].argv, ['shutdown.exe', '/r', '/t', '25'], 'W1: actual command must be /r, not /s')
+    await dispose6()
+
+    // Part G (Codex review W2): Production `apply()` preserves surviving `/a` tracking across fresh CommonJS module reload
+    if (process.platform === 'win32') {
+      const indexPath = require.resolve('../index.js')
+      const origSetTimeout = global.setTimeout
+      const origClearTimeout = global.clearTimeout
+      const prodTimers = []
+      const survivingAbortProd = deferred()
+      let abortProdCalls = 0
+      const rootG = { id: 'root-w2', status: 'running' }
+      const h7 = createHarness({
+        agents: [rootG],
+        spawn(spec) {
+          if (spec.argv.includes('/a')) {
+            abortProdCalls += 1
+            if (abortProdCalls === 1) return { done: survivingAbortProd.promise, kill() { return false } }
+            return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+          }
+          return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+        },
+      })
+      try {
+        global.setTimeout = (fn, ms) => {
+          const item = { fn, ms, cleared: false }
+          prodTimers.push(item)
+          return item
+        }
+        global.clearTimeout = (ref) => { if (ref && typeof ref === 'object') ref.cleared = true }
+
+        // Load fresh module instance #1 and call production `apply()`
+        delete require.cache[indexPath]
+        const mod1 = require('../index.js')
+        const disposeProd1 = mod1.apply(h7.ctx, { countdownSec: 15, marginSec: 5 })
+        await h7.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+        rootG.status = 'idle'
+        h7.emit('agent/status', { agent: rootG, status: 'idle' })
+        await flushMicrotasks()
+
+        const cProdP = h7.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })
+        await flushMicrotasks()
+        const abortTimer = prodTimers.find((t) => !t.cleared && t.ms === 5000)
+        assert.ok(abortTimer, 'W2: production abort timeout timer must be scheduled')
+        abortTimer.cleared = true
+        abortTimer.fn()
+        assert.strictEqual((await withTimeout(cProdP, 2000, 'W2 first cancel')).status, 500)
+        assert.strictEqual((await h7.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })).status, 200)
+        assert.strictEqual((await h7.callRoute('/api/dsh-afterwork/state')).json().pendingAbortHandleCount, 1)
+        await disposeProd1()
+
+        // Evict CommonJS cache and load fresh module instance #2 -> must STILL see surviving `/a`!
+        delete require.cache[indexPath]
+        const mod2 = require('../index.js')
+        const disposeProd2 = mod2.apply(h7.ctx, { countdownSec: 15, marginSec: 5 })
+        assert.strictEqual((await h7.callRoute('/api/dsh-afterwork/state')).json().pendingAbortHandleCount, 1, 'W2: production surviving /a must survive CJS module reload')
+        const blockedProd = await h7.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'restart' } })
+        assert.strictEqual(blockedProd.status, 409, 'W2: fresh reloaded module must still block replacement restart')
+
+        // Resolve surviving `/a` -> registry clears cleanly
+        survivingAbortProd.resolve({ exitCode: 0, signal: null })
+        await flushMicrotasks()
+        assert.strictEqual((await h7.callRoute('/api/dsh-afterwork/state')).json().pendingAbortHandleCount, 0)
+        assert.strictEqual((await h7.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'restart' } })).status, 200)
+        await disposeProd2()
+      } finally {
+        survivingAbortProd.resolve({ exitCode: 0, signal: null })
+        global.setTimeout = origSetTimeout
+        global.clearTimeout = origClearTimeout
+      }
+    }
+  }
+
+  // 7o. Codex review H4 & M6: Fresh baseline on arm from off (H4) + bounded completion retry while armed (M6)
+  {
+    // H4: active agent while off -> registry throws on idle -> arm while still throwing -> recover + duplicate idle -> MUST NOT trigger
+    const rootA = { id: 'root-h4', status: 'running' }
+    const h = createHarness({ agents: [rootA] })
+    const dispose = h.apply({ countdownSec: 20, marginSec: 5 }, { platform: 'win32' })
+
+    h.setAgentsBehavior('throw')
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    h.setAgentsBehavior('normal')
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+    assert.strictEqual(h.spawned.length, 0, 'arming from off during registry failure must clear stale batchActive')
+
+    // Fresh task after arming triggers normally
+    rootA.status = 'running'
+    h.emit('agent/status', { agent: rootA, status: 'running' })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+    assert.strictEqual(h.spawned.length, 1)
+    await dispose()
+
+    // M6: already armed -> transient enumeration failure on final idle -> bounded retry triggers once registry recovers
+    const rootB = { id: 'root-m6', status: 'running' }
+    const h2 = createHarness({ agents: [rootB] })
+    const dispose2 = h2.apply({ countdownSec: 20, marginSec: 5 }, {
+      platform: 'win32',
+      completionRetryIntervalMs: 500,
+      completionRetryMaxAttempts: 3,
+    })
+    await h2.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    h2.setAgentsBehavior('throw')
+    rootB.status = 'idle'
+    h2.emit('agent/status', { agent: rootB, status: 'idle' })
+    await flushMicrotasks()
+    assert.strictEqual(h2.spawned.length, 0)
+
+    // Still failing on attempt 1 -> schedules attempt 2
+    assert.strictEqual(h2.flushNextTimer(), true)
+    assert.strictEqual(h2.spawned.length, 0)
+
+    // Registry recovers before attempt 2 -> schedules shutdown automatically!
+    h2.setAgentsBehavior('normal')
+    assert.strictEqual(h2.flushNextTimer(), true)
+    await flushMicrotasks()
+    assert.strictEqual(h2.spawned.length, 1, 'bounded completion retry must trigger once enumeration recovers')
+    assert.deepStrictEqual(h2.spawned[0].argv, ['shutdown.exe', '/s', '/t', '25'])
+    await dispose2()
+
+    // M6 disarm cancels pending completion retry
+    const rootC = { id: 'root-m6c', status: 'running' }
+    const h3 = createHarness({ agents: [rootC] })
+    const dispose3 = h3.apply({ countdownSec: 20, marginSec: 5 }, {
+      platform: 'win32',
+      completionRetryIntervalMs: 500,
+      completionRetryMaxAttempts: 3,
+    })
+    await h3.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    h3.setAgentsBehavior('throw')
+    rootC.status = 'idle'
+    h3.emit('agent/status', { agent: rootC, status: 'idle' })
+    await h3.callRoute('/api/dsh-afterwork/disarm', { method: 'POST' })
+    h3.setAgentsBehavior('normal')
+    assert.strictEqual(h3.flushNextTimer(), false, 'disarm must cancel pending completion retry timer')
+    assert.strictEqual(h3.spawned.length, 0)
+    await dispose3()
+  }
+
+  // 7p. Codex review H5: `shutdown /a` exit code 1116 (ERROR_NO_SHUTDOWN_IN_PROGRESS) reconciles cleanly
+  {
+    const rootA = { id: 'root-h5', status: 'running' }
+    const h = createHarness({
+      agents: [rootA],
+      spawn(spec) {
+        if (spec.argv.includes('/a')) {
+          return { done: Promise.resolve({ exitCode: 1116, signal: null, stderr: 'No shutdown in progress' }) }
+        }
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    })
+    const dispose = h.apply({ countdownSec: 20, marginSec: 5 }, { platform: 'win32' })
+
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+    assert.strictEqual(h.spawned.length, 1)
+
+    const cancel1116 = await h.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })
+    assert.strictEqual(cancel1116.status, 200, 'exit code 1116 must be treated as confirmed reconciliation')
+    assert.strictEqual(cancel1116.json().ok, true)
+    assert.strictEqual(cancel1116.json().osScheduleState, 'none')
+    assert.strictEqual(cancel1116.json().state, 'idle')
+    assert.strictEqual(cancel1116.json().mode, 'off')
+    await dispose()
+    assert.strictEqual(h.routes.size, 0)
+  }
+
+  // 7q. Codex review M5: OS countdown deadline & firedTimer reflect actual dispatch timing after resolver delay
+  {
+    let clock = 1_700_000_000_000
+    const rootA = { id: 'root-m5', status: 'running' }
+    const resolveDef = deferred()
+    const h = createHarness({
+      agents: [rootA],
+      resolveExecutable() { return resolveDef.promise },
+    })
+    const dispose = h.apply({ countdownSec: 10, marginSec: 5 }, {
+      platform: 'win32',
+      now: () => clock,
+    })
+
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+
+    // While resolving executable, osScheduleState is `pending` and deadline is 0 (not yet dispatched)
+    const stPending = (await h.callRoute('/api/dsh-afterwork/state')).json()
+    assert.strictEqual(stPending.osScheduleState, 'pending')
+    assert.strictEqual(stPending.deadline, 0)
+
+    // Advance wall clock by 20s before resolver finishes!
+    clock += 20_000
+    resolveDef.resolve('shutdown.exe')
+    await flushMicrotasks()
+
+    const stScheduled = (await h.callRoute('/api/dsh-afterwork/state')).json()
+    assert.strictEqual(stScheduled.osScheduleState, 'scheduled')
+    assert.strictEqual(stScheduled.deadline, clock + 10_000, 'deadline must be derived from actual dispatch time')
+    // firedTimer should be scheduled for (10 + 5 + 5) * 1000 = 20_000ms from dispatch, NOT already expired!
+    const firedEntry = h.timers.find((t) => !t.cleared && t.ms === 20_000)
+    assert.ok(firedEntry, 'firedTimer must reflect effective OS deadline from actual dispatch time')
+    await dispose()
+  }
+
+  // 7r. Codex review M1 & R7: scripts/submit-to-awesome.mjs parses as valid ESM, exits cleanly on missing GH_TOKEN,
+  //     and rejects / exits nonzero when PR creation fails (without contacting GitHub)
+  {
+    const { pathToFileURL } = require('node:url')
+    const scriptPath = path.join(__dirname, '..', 'scripts', 'submit-to-awesome.mjs')
+    const syntax = spawnSync(process.execPath, ['--check', scriptPath], { encoding: 'utf8' })
+    assert.strictEqual(syntax.status, 0, `submit-to-awesome.mjs syntax check failed: ${syntax.stderr}`)
+    const env = Object.assign({}, process.env)
+    delete env.GH_TOKEN
+    const run = spawnSync(process.execPath, [scriptPath], { env, encoding: 'utf8' })
+    assert.strictEqual(run.status, 1)
+    assert.ok(run.stderr.includes('GH_TOKEN not set'), `expected GH_TOKEN guard, got: ${run.stderr}`)
+    assert.ok(!run.stderr.includes('ReferenceError'), `must not throw ESM ReferenceError: ${run.stderr}`)
+
+    // R7 + AW-03 + AW-05 + AW-09 + AW-10: Mocked submission checks fork-readiness polling, isolated temp child,
+    // spaces in workDir, credential-free push + GIT_ASKPASS + stripped clone env, entry-only staging on README failure,
+    // sanitized push error (no token leak), and nonzero rejection on PR HTTP 422!
+    const mod = await import(pathToFileURL(scriptPath).href)
+    const secretToken = 'ghp_SUPER_SECRET_TEST_TOKEN_123456'
+    const callerWorkDir = path.join(fakeHome, 'caller dir with spaces')
+    fs.mkdirSync(callerWorkDir, { recursive: true })
+    const sentinelFile = path.join(callerWorkDir, 'keep-me.txt')
+    fs.writeFileSync(sentinelFile, 'must survive submit()', 'utf8')
+
+    let forkPollCount = 0
+    const recordedExecs = []
+    let failPush = false
+    const mockReq = async (method, urlPath) => {
+      if (urlPath === '/user') return { status: 200, json: { login: 'tester' }, text: '{}' }
+      if (urlPath === '/repos/tester/dsh-afterwork') {
+        return {
+          status: 200,
+          json: { created_at: new Date(Date.now() - 5 * 86400000).toISOString(), topics: ['dsh-plugin'] },
+          text: '{}',
+        }
+      }
+      if (urlPath.includes('/commits')) return { status: 200, json: new Array(12).fill({}), text: '[]' }
+      if (urlPath.endsWith('/forks')) return { status: 202, json: { full_name: 'tester/custom-fork-name' }, text: '{}' }
+      if (urlPath === '/repos/tester/custom-fork-name') {
+        forkPollCount += 1
+        // Simulate async fork availability: 404 on first poll, 200 on second poll (AW-09)
+        return forkPollCount === 1
+          ? { status: 404, json: { message: 'Not Found' }, text: 'Not Found' }
+          : { status: 200, json: { full_name: 'tester/custom-fork-name' }, text: '{}' }
+      }
+      if (urlPath.endsWith('/pulls')) return { status: 422, json: { message: 'A pull request already exists' }, text: '{"message":"A pull request already exists"}' }
+      return { status: 404, json: null, text: '' }
+    }
+    const mockExecFile = (file, args, opts) => {
+      recordedExecs.push({ file, args: [...args], opts })
+      // Make README generator fail to verify AW-10 (stages only entry yml, not `-A`) and AW-03 (stripped env)
+      if (args.includes('scripts/generate-readme.mjs')) {
+        throw new Error('simulated generator failure')
+      }
+      if (failPush && file === 'git' && args.includes('push')) {
+        throw new Error(`simulated push failure mentioning ${secretToken}`)
+      }
+      return ''
+    }
+
+    // AW-13: Verify real npm-cli.js resolution and execution via process.execPath (--version, no network/install)
+    const resolvedNpmCli = mod.resolveNpmCliPath()
+    assert.ok(resolvedNpmCli && resolvedNpmCli.endsWith('npm-cli.js'), `AW-13: expected npm-cli.js path, got: ${resolvedNpmCli}`)
+    const npmVer = spawnSync(process.execPath, [resolvedNpmCli, '--version'], { encoding: 'utf8' })
+    assert.strictEqual(npmVer.status, 0, `AW-13: running npm-cli.js via process.execPath failed: ${npmVer.stderr}`)
+    assert.match(npmVer.stdout.trim(), /^\d+\.\d+\.\d+/, `AW-13: expected semver output, got: ${npmVer.stdout}`)
+
+    // AW-14: Pass a relative workDir so clone destination and cleanup must still resolve to absolute paths
+    const relWorkDir = path.relative(process.cwd(), callerWorkDir)
+    assert.ok(!path.isAbsolute(relWorkDir), 'test setup: relWorkDir should be relative')
+
+    await assert.rejects(
+      () => mod.submit({
+        token: secretToken,
+        req: mockReq,
+        execFile: mockExecFile,
+        workDir: relWorkDir,
+        npmCliPath: resolvedNpmCli,
+        forkPollRetries: 3,
+        forkPollDelayMs: 0,
+        env: { ...process.env, GH_TOKEN: secretToken, GITHUB_TOKEN: secretToken, NPM_TOKEN: 'npm_secret' },
+      }),
+      /PR FAIL 422/,
+      'PR creation failure must reject so automation receives nonzero exit'
+    )
+    // AW-05: Caller workDir and its pre-existing files MUST remain intact; invocation temp child cleaned up
+    assert.strictEqual(fs.existsSync(sentinelFile), true, 'AW-05: caller workDir contents must not be deleted')
+    assert.strictEqual(fs.readdirSync(callerWorkDir).length, 1, 'AW-05: invocation temp child must be cleaned up')
+    // AW-09 & AW-14: Fork readiness polled until 200, and clone passed explicit ABSOLUTE destination
+    assert.strictEqual(forkPollCount, 2, 'AW-09: must poll fork readiness until HTTP 200')
+    const cloneCall = recordedExecs.find((c) => c.file === 'git' && c.args[0] === 'clone')
+    assert.ok(cloneCall && cloneCall.args.length === 5 && path.isAbsolute(cloneCall.args[4]) && cloneCall.args[4].endsWith(path.sep + 'repo'), 'AW-09/AW-14: git clone must specify explicit absolute destination')
+    // AW-03: No token in any argv; clone/npm/generator envs have GH_TOKEN/GITHUB_TOKEN/NPM_TOKEN stripped; push uses GIT_ASKPASS
+    for (const c of recordedExecs) {
+      assert.ok(!c.args.join(' ').includes(secretToken), 'AW-03: secret token must never appear in execFile argv')
+    }
+    const npmCall = recordedExecs.find((c) => c.file === process.execPath && c.args[0] === resolvedNpmCli)
+    assert.ok(npmCall, 'AW-13: npm install should be invoked via process.execPath + npm-cli.js')
+    assert.strictEqual(npmCall.opts.env.GH_TOKEN, undefined, 'AW-03: GH_TOKEN must be stripped from cloned-repo npm install env')
+    assert.strictEqual(npmCall.opts.env.GITHUB_TOKEN, undefined)
+    assert.strictEqual(npmCall.opts.env.NPM_TOKEN, undefined)
+    const genCall = recordedExecs.find((c) => c.args.includes('scripts/generate-readme.mjs'))
+    assert.strictEqual(genCall.opts.env.GH_TOKEN, undefined, 'AW-03: GH_TOKEN must be stripped from cloned-repo README generator env')
+    const pushCall = recordedExecs.find((c) => c.file === 'git' && c.args.includes('push'))
+    assert.ok(pushCall && pushCall.opts.env.GIT_ASKPASS && pushCall.opts.env.DSH_SUBMIT_GIT_TOKEN === secretToken, 'AW-03: git push must use GIT_ASKPASS')
+    // AW-10: After README generator failed, `git add` must stage ONLY the entry file (no `-A`)
+    const addCall = recordedExecs.find((c) => c.file === 'git' && c.args[0] === 'add')
+    assert.deepStrictEqual(addCall.args, ['add', '--', 'data/plugins/tester__dsh-afterwork.yml'], 'AW-10: failed README gen must stage only entry yml')
+
+    // AW-03: Failed `git push` error message must NOT leak secretToken
+    failPush = true
+    forkPollCount = 0
+    await assert.rejects(
+      () => mod.submit({
+        token: secretToken,
+        req: mockReq,
+        execFile: mockExecFile,
+        workDir: callerWorkDir,
+        forkPollRetries: 3,
+        forkPollDelayMs: 0,
+      }),
+      (err) => {
+        assert.ok(err && err.message.includes('GIT PUSH FAIL'))
+        assert.ok(!err.message.includes(secretToken), 'AW-03: failed push error must redact GH_TOKEN')
+        assert.ok(err.message.includes('[REDACTED]'))
+        return true
+      }
+    )
+    assert.strictEqual(fs.existsSync(sentinelFile), true, 'AW-05: caller workDir must survive failed push cleanup')
+  }
+
+  // 7s. Codex review R1: Timed-out scheduling that exits with SIGTERM or rejects during kill race MUST stay uncertain & run `/a`
+  for (const terminationKind of ['signal', 'reject']) {
+    const rootA = { id: `root-r1-${terminationKind}`, status: 'running' }
+    const schedDone = deferred()
+    const killPromise = deferred() // kill() promise stays pending so `handle.done` wins the termination race
+    const h = createHarness({
+      agents: [rootA],
+      spawn(spec) {
+        if (spec.argv.includes('/s')) {
+          return {
+            done: schedDone.promise,
+            kill() {
+              if (terminationKind === 'signal') schedDone.resolve({ exitCode: null, signal: 'SIGTERM' })
+              else schedDone.reject(new Error('killed by signal'))
+              return killPromise.promise
+            },
+          }
+        }
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    })
+    const dispose = h.apply({ countdownSec: 10, marginSec: 0 }, {
+      platform: 'win32',
+      osCommandTimeoutMs: 100,
+      osKillConfirmMs: 50,
+    })
+
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+
+    const cancelP = h.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })
+    await flushMicrotasks()
+    const timeoutTimer = h.timers.find((t) => !t.cleared && t.ms === 100)
+    assert.ok(timeoutTimer, `R1 (${terminationKind}): scheduling timeout timer must exist`)
+    timeoutTimer.cleared = true
+    timeoutTimer.fn()
+    const cancelRes = await withTimeout(cancelP, 2000, `R1 cancel (${terminationKind})`)
+    assert.strictEqual(cancelRes.status, 200)
+    assert.strictEqual(h.spawned.length, 2, `R1 (${terminationKind}): must execute shutdown /a before reporting cancellation`)
+    assert.deepStrictEqual(h.spawned[1].argv, ['shutdown.exe', '/a'])
+    assert.strictEqual(cancelRes.json().osScheduleState, 'none')
+    assert.strictEqual(cancelRes.json().mode, 'off')
+    await dispose()
+  }
+
+  // 7t. Codex review R2: Surviving `/s` process after failed kill prevents `1116` from clearing recovery; late `/s` ok triggers auto `/a`
+  {
+    const rootA = { id: 'root-r2', status: 'running' }
+    const schedDone = deferred()
+    let abortCalls = 0
+    const h = createHarness({
+      agents: [rootA],
+      spawn(spec) {
+        if (spec.argv.includes('/s')) {
+          return { done: schedDone.promise, kill() { return false } }
+        }
+        abortCalls += 1
+        if (abortCalls === 1) {
+          return { done: Promise.resolve({ exitCode: 1116, signal: null, stderr: 'No shutdown in progress' }) }
+        }
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    })
+    const dispose = h.apply({ countdownSec: 15, marginSec: 5 }, {
+      platform: 'win32',
+      osCommandTimeoutMs: 100,
+      osKillConfirmMs: 50,
+    })
+
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+
+    // Trigger timeout -> kill() returns false -> surviving `/s` handle retained, osScheduleState='uncertain'
+    const timeoutTimer = h.timers.find((t) => !t.cleared && t.ms === 100)
+    assert.ok(timeoutTimer)
+    timeoutTimer.cleared = true
+    timeoutTimer.fn()
+    await flushMicrotasks()
+    assert.strictEqual((await h.callRoute('/api/dsh-afterwork/state')).json().osScheduleState, 'uncertain')
+
+    // User cancels -> `/a` returns 1116, but surviving `/s` is STILL alive -> MUST NOT report success or clear recovery!
+    const cancel1 = await h.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })
+    assert.strictEqual(cancel1.status, 500, '1116 while surviving /s is still alive must NOT clear recovery state')
+    assert.strictEqual(cancel1.json().osScheduleState, 'uncertain')
+    assert.strictEqual(abortCalls, 1)
+
+    // Now the surviving `/s` completes late with exitCode 0 -> plugin must immediately issue a reconciling `/a` and honor disarm!
+    schedDone.resolve({ exitCode: 0, signal: null })
+    await flushMicrotasks(24)
+    assert.strictEqual(abortCalls, 2, 'late /s completion must trigger automatic shutdown /a reconciliation')
+    const stFinal = (await h.callRoute('/api/dsh-afterwork/state')).json()
+    assert.strictEqual(stFinal.osScheduleState, 'none')
+    assert.strictEqual(stFinal.state, 'idle')
+    assert.strictEqual(stFinal.mode, 'off', 'prior explicit disarm intent must be honored after late reconciliation')
+    await dispose()
+  }
+
+  // 7u. Codex review R3: Changing countdownSec via /config during resolution must NOT desync active deadline from Windows `/t`
+  {
+    let clock = 1_700_000_000_000
+    const rootA = { id: 'root-r3', status: 'running' }
+    const resolveDef = deferred()
+    const h = createHarness({
+      agents: [rootA],
+      resolveExecutable() { return resolveDef.promise },
+    })
+    const dispose = h.apply({ countdownSec: 10, marginSec: 0 }, {
+      platform: 'win32',
+      now: () => clock,
+    })
+
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+
+    // Update countdownSec to 600 while executable resolution is still pending
+    const cfgRes = await h.callRoute('/api/dsh-afterwork/config', { method: 'POST', body: { countdownSec: 600 } })
+    assert.strictEqual(cfgRes.status, 200)
+    assert.strictEqual(cfgRes.json().countdownSec, 600)
+
+    clock += 2_000
+    resolveDef.resolve('shutdown.exe')
+    await flushMicrotasks()
+
+    assert.deepStrictEqual(h.spawned[0].argv, ['shutdown.exe', '/s', '/t', '10'])
+    const st = (await h.callRoute('/api/dsh-afterwork/state')).json()
+    assert.strictEqual(st.deadline, clock + 10_000, 'active deadline must use snapshotted 10s, NOT mutated 600s')
+    const firedEntry = h.timers.find((t) => !t.cleared && t.ms === 15_000)
+    assert.ok(firedEntry, 'firedTimer must also use snapshotted 10s + 0 margin + 5s slack')
+    await dispose()
+  }
+
+  // 7v. Codex review R4: Production timeout defaults vs minimum 10s/0-margin countdown + OS monitor starts at dispatch
+  {
+    const rootA = { id: 'root-r4', status: 'running', inbox: { nextTurn: [], nextStep: [] } }
+    const schedDone = deferred()
+    const h = createHarness({
+      agents: [rootA],
+      spawn(spec) {
+        if (spec.argv.includes('/s')) {
+          return {
+            done: schedDone.promise,
+            kill() {
+              schedDone.resolve({ exitCode: null, signal: 'SIGTERM' })
+              return true
+            },
+          }
+        }
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    })
+    // Use production defaults (do NOT override osCommandTimeoutMs / osKillConfirmMs / osMonitorIntervalMs)
+    const dispose = h.apply({ countdownSec: 10, marginSec: 0 }, { platform: 'win32' })
+
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+
+    // While `/s /t 10` is still pending, BOTH the 1s OS monitor AND a bounded scheduling timeout (< 10s) must be active!
+    const activeTimers = h.timers.filter((t) => !t.cleared)
+    assert.ok(activeTimers.some((t) => t.ms === 1000), '1s OS readiness monitor must start immediately at dispatch')
+    const schedTimer = activeTimers.find((t) => t.ms > 1000)
+    assert.ok(schedTimer && schedTimer.ms <= 4000, `scheduling timeout (${schedTimer && schedTimer.ms}ms) must leave ample margin before 10s OS deadline`)
+
+    // Queue inbox work while `/s` is hung -> monitor queues cancel, then scheduling timeout fires -> `/a` aborts well before 10s!
+    rootA.inbox.nextTurn.push({ text: 'urgent work during pending /s' })
+    const monTimer = activeTimers.find((t) => t.ms === 1000)
+    monTimer.cleared = true
+    monTimer.fn()
+    await flushMicrotasks()
+    schedTimer.cleared = true
+    schedTimer.fn()
+    await flushMicrotasks(24)
+    assert.strictEqual(h.spawned.length, 2, 'monitor + bounded timeout must issue shutdown /a before 10s deadline')
+    assert.deepStrictEqual(h.spawned[1].argv, ['shutdown.exe', '/a'])
+    await dispose()
+  }
+
+  // 7w. Codex review R6: Failed manual /disarm preserves disarm intent across automatic OS-monitor recovery
+  {
+    const rootA = { id: 'root-r6', status: 'running', inbox: { nextTurn: [], nextStep: [] } }
+    let abortAttempt = 0
+    const h = createHarness({
+      agents: [rootA],
+      spawn(spec) {
+        if (spec.argv.includes('/a')) {
+          abortAttempt += 1
+          if (abortAttempt === 1) return { done: Promise.resolve({ exitCode: 5, signal: null, stderr: 'access denied' }) }
+          return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+        }
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    })
+    const dispose = h.apply({ countdownSec: 20, marginSec: 5 }, { platform: 'win32', osMonitorIntervalMs: 500 })
+
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+
+    // Manual /disarm fails (exitCode 5) -> returns HTTP 500 and restarts monitor
+    const disarmFail = await h.callRoute('/api/dsh-afterwork/disarm', { method: 'POST' })
+    assert.strictEqual(disarmFail.status, 500)
+    assert.strictEqual(disarmFail.json().osScheduleState, 'scheduled')
+
+    // Queued work triggers automatic monitor retry (`disarm: false`), which succeeds -> MUST honor prior manual disarm!
+    rootA.inbox.nextTurn.push({ text: 'queued' })
+    const monTimer = h.timers.find((t) => !t.cleared && t.ms === 500)
+    assert.ok(monTimer)
+    monTimer.cleared = true
+    monTimer.fn()
+    await flushMicrotasks(24)
+
+    const stAfter = (await h.callRoute('/api/dsh-afterwork/state')).json()
+    assert.strictEqual(stAfter.osScheduleState, 'none')
+    assert.strictEqual(stAfter.mode, 'off', 'automatic recovery after failed manual disarm must preserve disarm intent')
+
+    // Finishing the queued work must NOT schedule a new shutdown
+    rootA.inbox.nextTurn.length = 0
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+    assert.strictEqual(h.spawned.length, 3, 'no new /s may be scheduled after preserved disarm completed')
+    await dispose()
+  }
+
+  // 7x. Codex review T1: Surviving `/s` completes BETWEEN `/a` dispatch and `/a` returning 1116 -> MUST issue final verification `/a`
+  {
+    const rootA = { id: 'root-t1', status: 'running' }
+    const schedDone = deferred()
+    const firstAbortDone = deferred()
+    let abortCalls = 0
+    const h = createHarness({
+      agents: [rootA],
+      spawn(spec) {
+        if (spec.argv.includes('/s')) {
+          return { done: schedDone.promise, kill() { return false } }
+        }
+        abortCalls += 1
+        if (abortCalls === 1) return { done: firstAbortDone.promise }
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    })
+    const dispose = h.apply({ countdownSec: 15, marginSec: 5 }, {
+      platform: 'win32',
+      osCommandTimeoutMs: 100,
+      osKillConfirmMs: 50,
+    })
+
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+
+    // Timeout `/s` -> survives termination -> osScheduleState='uncertain'
+    const timeoutTimer = h.timers.find((t) => !t.cleared && t.ms === 100)
+    assert.ok(timeoutTimer)
+    timeoutTimer.cleared = true
+    timeoutTimer.fn()
+    await flushMicrotasks()
+
+    // Start `/cancel` -> first `/a` is now in flight
+    const cancelP = h.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })
+    await flushMicrotasks()
+    assert.strictEqual(abortCalls, 1)
+
+    // Surviving `/s` completes with exitCode 0 BEFORE first `/a` resolves with 1116!
+    schedDone.resolve({ exitCode: 0, signal: null })
+    await flushMicrotasks()
+    firstAbortDone.resolve({ exitCode: 1116, signal: null, stderr: 'No shutdown in progress' })
+
+    const cancelRes = await withTimeout(cancelP, 2000, 'T1 cancel')
+    assert.strictEqual(cancelRes.status, 200)
+    assert.strictEqual(abortCalls, 2, 'T1: must run final verification /a when surviving /s settled during 1116 abort')
+    assert.deepStrictEqual(h.spawned.map((s) => s.argv), [
+      ['shutdown.exe', '/s', '/t', '20'],
+      ['shutdown.exe', '/a'],
+      ['shutdown.exe', '/a'],
+    ])
+    assert.strictEqual(cancelRes.json().osScheduleState, 'none')
+    assert.strictEqual(cancelRes.json().mode, 'off')
+    await dispose()
+  }
+
+  // 7y. Codex review AW-01 & T2: Successful `/a` (exit 0) MUST NOT discard a still-running `/s` handle;
+  //     once `/s` exits and final post-exit `/a` reconciles it, a replacement `restart` runs cleanly without interference
+  {
+    const rootA = { id: 'root-aw01', status: 'running' }
+    const oldSchedDone = deferred()
+    let abortCalls = 0
+    const h = createHarness({
+      agents: [rootA],
+      spawn(spec) {
+        if (spec.argv.includes('/s')) {
+          return { done: oldSchedDone.promise, kill() { return false } }
+        }
+        if (spec.argv.includes('/a')) {
+          abortCalls += 1
+          return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+        }
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    })
+    const dispose = h.apply({ countdownSec: 10, marginSec: 0 }, {
+      platform: 'win32',
+      osCommandTimeoutMs: 100,
+      osKillConfirmMs: 50,
+    })
+
+    // 1. Schedule shutdown A -> times out and survives termination
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+    const timeoutTimer = h.timers.find((t) => !t.cleared && t.ms === 100)
+    assert.ok(timeoutTimer)
+    timeoutTimer.cleared = true
+    timeoutTimer.fn()
+    await flushMicrotasks()
+
+    // 2. Cancel A while old `/s` is STILL running: even though `/a` returns exitCode 0 (could have cancelled
+    //    an unrelated app's shutdown!), plugin MUST keep recovery state active and refuse to report success (AW-01)!
+    const cancelWhileAlive = await h.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })
+    assert.strictEqual(cancelWhileAlive.status, 500, 'AW-01: exitCode 0 from /a must not clear recovery while /s is still alive')
+    assert.strictEqual(cancelWhileAlive.json().osScheduleState, 'uncertain')
+    assert.strictEqual(abortCalls, 1)
+
+    // Replacement OS schedule must ALSO stay blocked (HTTP 409) while old `/s` is still alive, without losing prior disarm!
+    const blockedRestart = await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'restart' } })
+    assert.strictEqual(blockedRestart.status, 409)
+
+    // 3. Old `/s` finally finishes (exitCode 0) -> triggers automatic post-exit `/a` reconciliation & honors disarm!
+    oldSchedDone.resolve({ exitCode: 0, signal: null })
+    await flushMicrotasks(24)
+    const stReconciled = (await h.callRoute('/api/dsh-afterwork/state')).json()
+    assert.strictEqual(stReconciled.osScheduleState, 'none')
+    assert.strictEqual(stReconciled.mode, 'off')
+    assert.strictEqual(abortCalls, 2, 'post-exit reconciliation must issue final /a after old /s exits')
+
+    // 4. Now arm restart B and complete a new task -> restart B runs cleanly!
+    const armB = await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'restart' } })
+    assert.strictEqual(armB.status, 200)
+    rootA.status = 'running'
+    h.emit('agent/status', { agent: rootA, status: 'running' })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+    const stB = (await h.callRoute('/api/dsh-afterwork/state')).json()
+    assert.strictEqual(stB.countdownMode, 'restart')
+    assert.strictEqual(stB.state, 'countdown')
+    assert.strictEqual(stB.osScheduleState, 'scheduled')
+    await dispose()
+  }
+
+  // 7aa. Codex review AW-02: Fired timer must NOT stop monitor while `/s` is still alive; late `/s` success auto-aborts ambiguous schedule
+  {
+    const rootA = { id: 'root-aw02', status: 'running', inbox: { nextTurn: [], nextStep: [] } }
+    const schedDone = deferred()
+    let abortCalls = 0
+    const h = createHarness({
+      agents: [rootA],
+      spawn(spec) {
+        if (spec.argv.includes('/s')) return { done: schedDone.promise, kill() { return false } }
+        if (spec.argv.includes('/a')) {
+          abortCalls += 1
+          return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+        }
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    })
+    const dispose = h.apply({ countdownSec: 10, marginSec: 0 }, {
+      platform: 'win32',
+      osCommandTimeoutMs: 100,
+      osKillConfirmMs: 50,
+      osMonitorIntervalMs: 500,
+    })
+
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+
+    // Timeout `/s` -> enters `uncertain` with surviving handle + firedTimer (15000ms) + monitor (500ms)
+    const tSched = h.timers.find((t) => !t.cleared && t.ms === 100)
+    assert.ok(tSched)
+    tSched.cleared = true
+    tSched.fn()
+    await flushMicrotasks()
+
+    // Fire the `firedTimer` while `/s` is STILL alive -> must NOT transition to `fired` or stop the monitor!
+    const tFired = h.timers.find((t) => !t.cleared && t.ms > 1000)
+    assert.ok(tFired)
+    tFired.cleared = true
+    tFired.fn()
+    await flushMicrotasks()
+    const stMid = (await h.callRoute('/api/dsh-afterwork/state')).json()
+    assert.strictEqual(stMid.state, 'countdown', 'AW-02: must stay in countdown while surviving /s has not exited')
+    assert.ok(h.timers.some((t) => !t.cleared && t.ms === 500), 'AW-02: OS readiness monitor must remain active')
+
+    // Now surviving `/s` finally submits and exits 0 -> ambiguous late schedule MUST be auto-aborted via `/a` and preserve lastSkip (AW-02, AW-15)!
+    schedDone.resolve({ exitCode: 0, signal: null })
+    await flushMicrotasks(24)
+    assert.strictEqual(abortCalls, 1, 'AW-02: late scheduling success after timeout must auto-abort ambiguous schedule')
+    const stAfter = (await h.callRoute('/api/dsh-afterwork/state')).json()
+    assert.strictEqual(stAfter.osScheduleState, 'none')
+    assert.strictEqual(stAfter.state, 'idle')
+    assert.strictEqual(stAfter.mode, 'shutdown', 'auto-abort of ambiguous schedule keeps mode armed')
+    assert.ok(stAfter.lastSkip && stAfter.lastSkip.reason.includes('延迟完成'), 'AW-15: unsolicited late-success cancellation must preserve skip reason in /state')
+    await dispose()
+  }
+
+  // 7ae. Codex review AW-11: Surviving `/s` completes mid-abort after original deadline expired, and `/a` fails ->
+  //      must refresh deadline, stay in `countdown`, and keep OS readiness monitor active!
+  {
+    let clock = 1_700_000_000_000
+    const rootA = { id: 'root-aw11', status: 'running', inbox: { nextTurn: [], nextStep: [] } }
+    const schedDone = deferred()
+    const abortDone = deferred()
+    let abortCalls = 0
+    const h = createHarness({
+      agents: [rootA],
+      spawn(spec) {
+        if (spec.argv.includes('/s')) return { done: schedDone.promise, kill() { return false } }
+        abortCalls += 1
+        if (abortCalls === 1) return { done: abortDone.promise }
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    })
+    const dispose = h.apply({ countdownSec: 10, marginSec: 0 }, {
+      platform: 'win32',
+      now: () => clock,
+      osCommandTimeoutMs: 100,
+      osKillConfirmMs: 50,
+      osMonitorIntervalMs: 500,
+    })
+
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+
+    const tSched = h.timers.find((t) => !t.cleared && t.ms === 100)
+    assert.ok(tSched)
+    tSched.cleared = true
+    tSched.fn()
+    await flushMicrotasks()
+
+    // Advance wall clock PAST the original 10s deadline while `/s` is still alive
+    clock += 20_000
+    const cancelP = h.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })
+    await flushMicrotasks()
+    assert.strictEqual(abortCalls, 1)
+
+    // Surviving `/s` submits & exits 0 mid-abort, THEN `/a` fails (exitCode 5)!
+    schedDone.resolve({ exitCode: 0, signal: null })
+    await flushMicrotasks()
+    abortDone.resolve({ exitCode: 5, signal: null, stderr: 'access denied' })
+    const cancelRes = await withTimeout(cancelP, 2000, 'AW-11 failed abort')
+    assert.strictEqual(cancelRes.status, 500)
+
+    const stFail = cancelRes.json()
+    assert.strictEqual(stFail.osScheduleState, 'scheduled')
+    assert.strictEqual(stFail.state, 'countdown', 'AW-11: must stay in countdown, not fired')
+    assert.strictEqual(stFail.deadline, clock + 10_000, 'AW-11: expired original deadline must be refreshed on mid-abort late success')
+    // Must have an active 500ms monitor AND firedTimer with full 15000ms (NOT 1000ms!)
+    assert.ok(h.timers.some((t) => !t.cleared && t.ms === 500), 'AW-11: OS readiness monitor must stay active')
+    assert.ok(h.timers.some((t) => !t.cleared && t.ms === 15_000), 'AW-11: firedTimer must not expire in 1s against refreshed deadline')
+    assert.strictEqual(h.timers.some((t) => !t.cleared && t.ms === 1000), false, 'AW-11: must not schedule 1s expired firedTimer')
+
+    // Queued inbox work triggers monitor retry -> second `/a` succeeds & honors disarm!
+    rootA.inbox.nextTurn.push({ text: 'new work after failed abort' })
+    const mon = h.timers.find((t) => !t.cleared && t.ms === 500)
+    mon.cleared = true
+    mon.fn()
+    await flushMicrotasks(24)
+    assert.strictEqual(abortCalls, 2)
+    assert.strictEqual((await h.callRoute('/api/dsh-afterwork/state')).json().mode, 'off')
+    await dispose()
+
+    // AW-11 Part B (before original deadline): `/s` submits at t=9s (< 10s deadline) while `/a` fails ->
+    // deadline must extend to t=19s (firedTimer=15s from t=9s -> t=24s), so inbox work at t=16s still triggers `/a`!
+    let clockB = 1_700_000_000_000
+    const rootB = { id: 'root-aw11b', status: 'running', inbox: { nextTurn: [], nextStep: [] } }
+    const schedDoneB = deferred()
+    const abortDoneB = deferred()
+    let abortCallsB = 0
+    const hB = createHarness({
+      agents: [rootB],
+      spawn(spec) {
+        if (spec.argv.includes('/s')) return { done: schedDoneB.promise, kill() { return false } }
+        abortCallsB += 1
+        if (abortCallsB === 1) return { done: abortDoneB.promise }
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    })
+    const disposeB = hB.apply({ countdownSec: 10, marginSec: 0 }, {
+      platform: 'win32',
+      now: () => clockB,
+      osCommandTimeoutMs: 100,
+      osKillConfirmMs: 50,
+      osMonitorIntervalMs: 500,
+    })
+
+    await hB.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootB.status = 'idle'
+    hB.emit('agent/status', { agent: rootB, status: 'idle' })
+    await flushMicrotasks()
+
+    const tSchedB = hB.timers.find((t) => !t.cleared && t.ms === 100)
+    assert.ok(tSchedB)
+    tSchedB.cleared = true
+    tSchedB.fn()
+    await flushMicrotasks()
+
+    // Advance to t=9s (BEFORE original 10s deadline!)
+    clockB += 9_000
+    const cancelBP = hB.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })
+    await flushMicrotasks()
+    assert.strictEqual(abortCallsB, 1)
+
+    // Surviving `/s` submits at t=9s while `/a` fails immediately afterward at t=9s
+    schedDoneB.resolve({ exitCode: 0, signal: null })
+    await flushMicrotasks()
+    abortDoneB.resolve({ exitCode: 5, signal: null, stderr: 'access denied' })
+    const cancelBRes = await withTimeout(cancelBP, 2000, 'AW-11b failed abort before original deadline')
+    assert.strictEqual(cancelBRes.status, 500)
+
+    const stFailB = cancelBRes.json()
+    assert.strictEqual(stFailB.state, 'countdown')
+    assert.strictEqual(stFailB.deadline, clockB + 10_000, 'AW-11b: deadline must extend to full 10s from t=9s process exit (t=19s)')
+    const firedTimerB = hB.timers.find((t) => !t.cleared && t.ms === 15_000)
+    assert.ok(firedTimerB, 'AW-11b: firedTimer must be 15s from t=9s (t=24s), NOT 6s against stale t=10s deadline')
+
+    // Advance to t=16s (past the old t=15s fired window!) -> monitor is STILL active and cancels on queued inbox work!
+    clockB += 7_000
+    rootB.inbox.nextTurn.push({ text: 'queued at t=16s' })
+    const monB = hB.timers.find((t) => !t.cleared && t.ms === 500)
+    assert.ok(monB, 'AW-11b: monitor must still be active at t=16s')
+    monB.cleared = true
+    monB.fn()
+    await flushMicrotasks(24)
+    assert.strictEqual(abortCallsB, 2, 'AW-11b: inbox work at t=16s must trigger another /a')
+    assert.strictEqual((await hB.callRoute('/api/dsh-afterwork/state')).json().mode, 'off')
+    await disposeB()
+  }
+
+  // 7af. Codex review AW-12: Unsolicited abnormal exit of surviving `/s` after firedTimer expired MUST reconcile via post-exit `/a`
+  {
+    const rootA = { id: 'root-aw12', status: 'running' }
+    const schedDone = deferred()
+    let abortCalls = 0
+    const h = createHarness({
+      agents: [rootA],
+      spawn(spec) {
+        if (spec.argv.includes('/s')) return { done: schedDone.promise, kill() { return false } }
+        if (spec.argv.includes('/a')) {
+          abortCalls += 1
+          return { done: Promise.resolve({ exitCode: 1116, signal: null, stderr: 'No shutdown in progress' }) }
+        }
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    })
+    const dispose = h.apply({ countdownSec: 10, marginSec: 0 }, {
+      platform: 'win32',
+      osCommandTimeoutMs: 100,
+      osKillConfirmMs: 50,
+    })
+
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+
+    const tSched = h.timers.find((t) => !t.cleared && t.ms === 100)
+    assert.ok(tSched)
+    tSched.cleared = true
+    tSched.fn()
+    await flushMicrotasks()
+
+    // Fired timer expires while `/s` is still alive
+    const tFired = h.timers.find((t) => !t.cleared && t.ms > 1000)
+    assert.ok(tFired)
+    tFired.cleared = true
+    tFired.fn()
+    await flushMicrotasks()
+
+    // Now `/s` exits abnormally with no prior manual cancel -> MUST run post-exit `/a` and reconcile out of `uncertain`!
+    schedDone.resolve({ exitCode: null, signal: 'SIGTERM' })
+    await flushMicrotasks(24)
+    assert.strictEqual(abortCalls, 1, 'AW-12: abnormal exit of surviving /s must trigger post-exit /a reconciliation')
+    const stAfter = (await h.callRoute('/api/dsh-afterwork/state')).json()
+    assert.strictEqual(stAfter.osScheduleState, 'none')
+    assert.strictEqual(stAfter.state, 'idle')
+    assert.strictEqual(stAfter.mode, 'shutdown')
+    assert.ok(stAfter.lastSkip && stAfter.lastSkip.reason.includes('异常退出'), 'AW-12/AW-15: reconciliation notice must be preserved in lastSkip')
+    await dispose()
+  }
+
+  // 7ab. Codex review AW-04: Earlier `/arm` streaming its body MUST NOT override a later `/disarm` or `/cancel`
+  {
+    const rootA = { id: 'root-aw04', status: 'idle' }
+    const h = createHarness({ agents: [rootA] })
+    const dispose = h.apply({ countdownSec: 20 }, { platform: 'win32' })
+
+    const armRoute = h.routes.get('/api/dsh-afterwork/arm')
+    const armReq = new EventEmitter()
+    armReq.method = 'POST'
+    armReq.headers = {}
+    let armStatus = 0
+    let armChunks = []
+    const armRes = {
+      writeHead(s) { armStatus = s },
+      end(d) { if (d !== undefined) armChunks.push(Buffer.from(String(d))) },
+    }
+
+    // Start `/arm` route BEFORE ending its body stream (reserves arrivalSeq first!)
+    const armPromise = Promise.resolve(armRoute.handler(armReq, armRes))
+    armReq.emit('data', Buffer.from('{"mode":"sh'))
+
+    // Meanwhile, a later `/disarm` arrives and completes!
+    const disarmRes = await h.callRoute('/api/dsh-afterwork/disarm', { method: 'POST' })
+    assert.strictEqual(disarmRes.status, 200)
+    assert.strictEqual(disarmRes.json().mode, 'off')
+
+    // Now the earlier `/arm` finishes streaming its body -> MUST yield to the later `/disarm`!
+    armReq.emit('data', Buffer.from('utdown"}'))
+    armReq.emit('end')
+    await armPromise
+    assert.strictEqual(armStatus, 200)
+    assert.strictEqual((await h.callRoute('/api/dsh-afterwork/state')).json().mode, 'off', 'AW-04: earlier /arm must not override later /disarm')
+    await dispose()
+  }
+
+  // 7ac. Codex review AW-06: Explicit `trustedOrigins` allows configured non-loopback public Origin while rejecting others
+  {
+    const rootA = { id: 'root-aw06', status: 'idle' }
+    const h = createHarness({ agents: [rootA] })
+    const dispose = h.apply({ countdownSec: 20, trustedOrigins: ['https://dsh.example.com/'] }, { platform: 'win32' })
+
+    const okProxy = await h.callRoute('/api/dsh-afterwork/arm', {
+      method: 'POST',
+      headers: { origin: 'https://dsh.example.com' },
+      body: { mode: 'lock' },
+    })
+    assert.strictEqual(okProxy.status, 200, 'AW-06: configured trustedOrigins entry must be allowed')
+    const badScheme = await h.callRoute('/api/dsh-afterwork/disarm', {
+      method: 'POST',
+      headers: { origin: 'http://dsh.example.com' },
+    })
+    assert.strictEqual(badScheme.status, 403, 'AW-06: mismatched scheme must remain rejected')
+    const badHost = await h.callRoute('/api/dsh-afterwork/disarm', {
+      method: 'POST',
+      headers: { origin: 'https://evil.example.com' },
+    })
+    assert.strictEqual(badHost.status, 403, 'AW-06: untrusted host must remain rejected')
+    await dispose()
+  }
+
+  // 7ad. Codex review AW-07: Local actions (`sleep`/`lock`) have bounded `localResolveTimeoutMs` fallback so unattended execution completes
+  {
+    const rootA = { id: 'root-aw07', status: 'running' }
+    const h = createHarness({
+      agents: [rootA],
+      resolveExecutable() { return deferred().promise }, // hangs forever
+    })
+    const dispose = h.apply({ countdownSec: 15 }, { platform: 'win32', localResolveTimeoutMs: 250 })
+
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'sleep' } })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    assert.strictEqual(h.flushNextTimer(), true) // countdown expires -> starts resolveExecutable('powershell')
+    await flushMicrotasks()
+    assert.strictEqual(h.spawned.length, 0)
+
+    // Flush localResolveTimeoutMs (250ms) -> falls back to bare 'powershell' and executes unattended sleep!
+    const resolveTimer = h.timers.find((t) => !t.cleared && t.ms === 250)
+    assert.ok(resolveTimer, 'AW-07: local action must schedule bounded resolveTimeoutMs')
+    resolveTimer.cleared = true
+    resolveTimer.fn()
+    await flushMicrotasks()
+    assert.strictEqual(h.spawned.length, 1, 'AW-07: local action must spawn via bare fallback after resolver timeout')
+    assert.strictEqual(h.spawned[0].argv[0], 'powershell')
+    await dispose()
+  }
+
+  // 7z. Codex review T3: Pre-timeout abnormal scheduling exit (signal or `handle.done` rejection) MUST stay uncertain & run `/a`
+  for (const preTimeoutKind of ['signal', 'reject']) {
+    const rootA = { id: `root-t3-${preTimeoutKind}`, status: 'running' }
+    const schedDone = deferred()
+    const h = createHarness({
+      agents: [rootA],
+      spawn(spec) {
+        if (spec.argv.includes('/s')) return { done: schedDone.promise }
+        return { done: Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    })
+    const dispose = h.apply({ countdownSec: 20, marginSec: 5 }, { platform: 'win32' })
+
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+
+    const cancelP = h.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })
+    await flushMicrotasks()
+
+    // Settle `/s` abnormally BEFORE any timeout fires!
+    if (preTimeoutKind === 'signal') schedDone.resolve({ exitCode: null, signal: 'SIGTERM' })
+    else schedDone.reject(new Error('host interrupted scheduling process'))
+
+    const cancelRes = await withTimeout(cancelP, 2000, `T3 cancel (${preTimeoutKind})`)
+    assert.strictEqual(cancelRes.status, 200)
+    assert.strictEqual(h.spawned.length, 2, `T3 (${preTimeoutKind}): must run shutdown /a before reporting cancellation`)
+    assert.deepStrictEqual(h.spawned[1].argv, ['shutdown.exe', '/a'])
+    assert.strictEqual(cancelRes.json().osScheduleState, 'none')
+    assert.strictEqual(cancelRes.json().mode, 'off')
+    await dispose()
   }
 
   // 8. UI DOM regression tests (sidebar selection, replacement, keyboard nav, cancel error, teardown)
@@ -1860,6 +3500,7 @@ async function runTests() {
       document: doc,
       fetch: win.fetch,
       MutationObserver: win.MutationObserver,
+      AbortController: win.AbortController,
       console,
       Date,
       Math,
@@ -2076,6 +3717,381 @@ async function runTests() {
     assert.strictEqual(sb2.nav.querySelector('[data-dsh-aw-entry]'), null, 'teardown should remove entry')
     assert.strictEqual(dom.intervals.size, 0, 'teardown should clear polling interval')
     // Calling teardown a second time is idempotent
+    win.__dshAfterworkTeardown()
+  }
+
+  // 9. Codex review M2, M3, L1, L2: UI stale poll ordering, hung fetch timeout + teardown abort, toast stack & a11y
+  {
+    let pendingStateDef = null
+    let stateCalls = 0
+    let lastStateSignal = null
+    let pendingCancelDef = null
+    let cancelSignals = []
+
+    const dom = createMockDom((url, init) => {
+      if (url === '/api/dsh-afterwork/state') {
+        stateCalls += 1
+        lastStateSignal = init && init.signal ? init.signal : null
+        pendingStateDef = deferred()
+        return pendingStateDef.promise
+      }
+      if (url === '/api/dsh-afterwork/cancel') {
+        if (init && init.signal) cancelSignals.push(init.signal)
+        pendingCancelDef = deferred()
+        return pendingCancelDef.promise
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) })
+    })
+    const { window: win, document: doc } = dom
+
+    const scrollport = doc.createElement('div')
+    scrollport.setAttribute('data-sidebar-scrollport', '')
+    const nav = doc.createElement('nav')
+    const moreAnchor = doc.createElement('div')
+    const moreBtn = doc.createElement('button')
+    moreBtn.className = 'wtg9ga_panelRow'
+    moreBtn.setAttribute('aria-haspopup', 'menu')
+    moreBtn.textContent = '更多'
+    moreAnchor.appendChild(moreBtn)
+    nav.appendChild(moreAnchor)
+    const wsSlot = doc.createElement('div')
+    wsSlot.setAttribute('data-slot', 'sidebar.workspaces')
+    scrollport.appendChild(nav)
+    scrollport.appendChild(wsSlot)
+    doc.body.appendChild(scrollport)
+
+    const sandbox = {
+      window: win,
+      document: doc,
+      fetch: win.fetch,
+      MutationObserver: win.MutationObserver,
+      AbortController: win.AbortController,
+      console,
+      Date,
+      Math,
+      Object,
+      Array,
+      String,
+      Number,
+      Boolean,
+      RegExp,
+      JSON,
+      Promise,
+      Error,
+    }
+    vm.runInNewContext(uiSource, sandbox, { filename: 'ui.js' })
+
+    // L1: bannerEl and noteEl are stacked inside a shared .dsh-aw-toast-stack with banner prioritized first
+    const toastStack = doc.querySelector('.dsh-aw-toast-stack')
+    assert.ok(toastStack, 'shared toast stack container must exist')
+    const banner = toastStack.children[0]
+    const note = toastStack.children[1]
+    assert.ok(banner && banner.classList.contains('danger'), 'countdown banner must be first in toast stack')
+    assert.ok(note && note.classList.contains('warn'), 'secondary notice must be stacked below countdown banner')
+
+    // L2: banner uses role="region" (not repeating role="alert"), dedicated sr-only alert handles announcements
+    assert.strictEqual(banner.getAttribute('role'), 'region')
+    const srAlert = doc.querySelector('.dsh-aw-sr-only')
+    assert.ok(srAlert && srAlert.getAttribute('role') === 'alert', 'dedicated assertive live region must exist')
+    const trigger = doc.querySelector('.dsh-aw-trigger')
+    assert.ok(trigger.getAttribute('aria-label').includes('未开启'), 'trigger aria-label must reflect idle/off state')
+
+    // Initial poll is in flight -> resolve it with an active shutdown countdown
+    assert.strictEqual(stateCalls, 1)
+    const countdownPayload = {
+      armed: true,
+      mode: 'shutdown',
+      countdownMode: 'shutdown',
+      state: 'countdown',
+      osScheduleState: 'scheduled',
+      localExecState: 'none',
+      deadline: Date.now() + 35000,
+      countdownSec: 60,
+      onlyOnSuccess: true,
+      agentsAvailable: true,
+      activeCount: 0,
+      rootCount: 1,
+      erroredCount: 0,
+    }
+    pendingStateDef.resolve({ ok: true, status: 200, json: async () => countdownPayload })
+    await flushMicrotasks()
+    assert.ok(trigger.getAttribute('aria-label').includes('关机'), 'trigger aria-label must update for countdown')
+    assert.ok(srAlert.textContent.includes('关机'), 'entering countdown must announce once via srAlert')
+
+    // M2: Start a slow poll, then click Cancel (control op completes first) -> late stale poll MUST NOT restore countdown!
+    dom.runIntervals()
+    assert.strictEqual(stateCalls, 2)
+    const stalePollDef = pendingStateDef
+    const stalePollSignal = lastStateSignal
+
+    const cancelBtn = doc.querySelector('.dsh-aw-toast.danger .dsh-aw-cancel-btn')
+    cancelBtn.dispatchEvent({ type: 'click' })
+    assert.strictEqual(stalePollSignal.aborted, true, 'starting a control op should abort in-flight poll')
+
+    // Even if a fetch implementation ignores AbortSignal and still resolves the stale countdown payload later:
+    pendingCancelDef.resolve({
+      ok: true,
+      status: 200,
+      json: async () => Object.assign({}, countdownPayload, {
+        ok: true,
+        armed: false,
+        mode: 'off',
+        countdownMode: null,
+        state: 'idle',
+        osScheduleState: 'none',
+        deadline: 0,
+      }),
+    })
+    await flushMicrotasks()
+    assert.ok(!banner.classList.contains('show'), 'banner must hide after cancel succeeds')
+    assert.ok(trigger.getAttribute('aria-label').includes('未开启'))
+
+    stalePollDef.resolve({ ok: true, status: 200, json: async () => countdownPayload })
+    await flushMicrotasks()
+    assert.ok(!banner.classList.contains('show'), 'stale poll response must NOT restore cancelled countdown')
+
+    // M3: Hung GET /state prevents overlapping polls, times out cleanly, increments pollFailureCount, and aborts on teardown
+    // First put UI back into countdown via a normal poll
+    dom.runIntervals()
+    assert.strictEqual(stateCalls, 3)
+    pendingStateDef.resolve({ ok: true, status: 200, json: async () => countdownPayload })
+    await flushMicrotasks()
+
+    // Start a hung poll (never resolves) -> next interval tick must NOT start an overlapping poll
+    dom.runIntervals()
+    assert.strictEqual(stateCalls, 4)
+    const hungSignal1 = lastStateSignal
+    dom.runIntervals()
+    assert.strictEqual(stateCalls, 4, 'must not start overlapping poll while previous poll is in flight')
+
+    // Flush the poll timeout -> aborts hung fetch #1 and increments failure count (1)
+    dom.flushTimeouts()
+    await flushMicrotasks()
+    assert.strictEqual(hungSignal1.aborted, true, 'poll timeout must abort hung fetch')
+
+    // Second hung poll -> timeout increments failure count to 2 -> surfaces connection-lost warning!
+    dom.runIntervals()
+    assert.strictEqual(stateCalls, 5)
+    dom.flushTimeouts()
+    await flushMicrotasks()
+    const bannerErr = doc.querySelector('.dsh-aw-toast-err')
+    assert.ok(bannerErr.classList.contains('show'), 'two timed-out polls must surface connection-lost error')
+    assert.ok(bannerErr.textContent.includes('shutdown /a'))
+
+    // Start one more hung poll and call teardown() -> must abort active AbortController cleanly
+    dom.runIntervals()
+    assert.strictEqual(stateCalls, 6)
+    const teardownSignal = lastStateSignal
+    win.__dshAfterworkTeardown()
+    assert.strictEqual(teardownSignal.aborted, true, 'teardown must abort in-flight requests')
+    assert.strictEqual(doc.querySelector('.dsh-aw-toast-stack'), null, 'teardown must remove toast stack')
+    assert.strictEqual(doc.querySelector('.dsh-aw-sr-only'), null, 'teardown must remove sr live region')
+  }
+
+  // 9b. Codex review R5: Stalled response body (headers ok, `res.json()` never resolves) stays inside timeout & teardown abort
+  {
+    let stateCalls = 0
+    let lastStateSignal = null
+    let lastCancelSignal = null
+    let stateMode = 'normal' // 'normal' | 'hung-body'
+    const countdownPayload = {
+      armed: true,
+      mode: 'shutdown',
+      countdownMode: 'shutdown',
+      state: 'countdown',
+      osScheduleState: 'scheduled',
+      localExecState: 'none',
+      deadline: Date.now() + 30000,
+      countdownSec: 60,
+      onlyOnSuccess: true,
+      agentsAvailable: true,
+      activeCount: 0,
+      rootCount: 1,
+      erroredCount: 0,
+    }
+
+    const dom = createMockDom((url, init) => {
+      if (url === '/api/dsh-afterwork/state') {
+        stateCalls += 1
+        lastStateSignal = init && init.signal ? init.signal : null
+        if (stateMode === 'hung-body') {
+          return Promise.resolve({ ok: true, status: 200, json: () => deferred().promise })
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => countdownPayload })
+      }
+      if (url === '/api/dsh-afterwork/cancel') {
+        lastCancelSignal = init && init.signal ? init.signal : null
+        // Headers succeed immediately, but body `json()` stalls forever!
+        return Promise.resolve({ ok: true, status: 200, json: () => deferred().promise })
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) })
+    })
+    const { window: win, document: doc } = dom
+
+    const scrollport = doc.createElement('div')
+    scrollport.setAttribute('data-sidebar-scrollport', '')
+    const nav = doc.createElement('nav')
+    const moreAnchor = doc.createElement('div')
+    const moreBtn = doc.createElement('button')
+    moreBtn.className = 'wtg9ga_panelRow'
+    moreBtn.setAttribute('aria-haspopup', 'menu')
+    moreBtn.textContent = '更多'
+    moreAnchor.appendChild(moreBtn)
+    nav.appendChild(moreAnchor)
+    const wsSlot = doc.createElement('div')
+    wsSlot.setAttribute('data-slot', 'sidebar.workspaces')
+    scrollport.appendChild(nav)
+    scrollport.appendChild(wsSlot)
+    doc.body.appendChild(scrollport)
+
+    const sandbox = {
+      window: win,
+      document: doc,
+      fetch: win.fetch,
+      MutationObserver: win.MutationObserver,
+      AbortController: win.AbortController,
+      console,
+      Date,
+      Math,
+      Object,
+      Array,
+      String,
+      Number,
+      Boolean,
+      RegExp,
+      JSON,
+      Promise,
+      Error,
+    }
+    vm.runInNewContext(uiSource, sandbox, { filename: 'ui.js' })
+    await flushMicrotasks()
+    assert.strictEqual(stateCalls, 1)
+
+    // Part A (POST body stall): click cancel -> headers ok, json() hangs -> flushing timeout aborts controller & releases polling!
+    const cancelBtn = doc.querySelector('.dsh-aw-toast.danger .dsh-aw-cancel-btn')
+    cancelBtn.dispatchEvent({ type: 'click' })
+    await flushMicrotasks()
+    assert.ok(lastCancelSignal && lastCancelSignal.aborted === false, 'cancel controller must remain active during json() body read')
+    dom.flushTimeouts()
+    await flushMicrotasks()
+    assert.strictEqual(lastCancelSignal.aborted, true, 'timeout must abort stalled POST json() body')
+    const bannerErr = doc.querySelector('.dsh-aw-toast-err')
+    assert.ok(bannerErr.classList.contains('show') && bannerErr.textContent.includes('请求超时'), 'stalled POST body must surface timeout error')
+
+    // Polling must resume cleanly now that inflightControlCount was released!
+    stateMode = 'hung-body'
+    dom.runIntervals()
+    await flushMicrotasks()
+    assert.strictEqual(stateCalls, 2, 'polling must resume after stalled POST body times out')
+
+    // Part B (GET body stall): headers ok, json() hangs -> overlapping poll must be blocked until body settles/times out, and teardown aborts it!
+    dom.runIntervals()
+    assert.strictEqual(stateCalls, 2, 'overlapping GET poll must be prevented while previous GET json() body is still stalled')
+    assert.strictEqual(lastStateSignal.aborted, false)
+    win.__dshAfterworkTeardown()
+    assert.strictEqual(lastStateSignal.aborted, true, 'teardown must still abort controller for stalled GET response body')
+  }
+
+  // 9c. Codex review AW-08: Obsolete control response must NOT overwrite newer error, close menu, or restore focus
+  {
+    const armDefs = []
+    const idlePayload = {
+      armed: false,
+      mode: 'off',
+      countdownMode: null,
+      state: 'idle',
+      osScheduleState: 'none',
+      localExecState: 'none',
+      deadline: 0,
+      countdownSec: 60,
+      onlyOnSuccess: true,
+      agentsAvailable: true,
+      activeCount: 0,
+      rootCount: 1,
+      erroredCount: 0,
+    }
+    const dom = createMockDom((url) => {
+      if (url === '/api/dsh-afterwork/state') {
+        return Promise.resolve({ ok: true, status: 200, json: async () => idlePayload })
+      }
+      if (url === '/api/dsh-afterwork/arm') {
+        const d = deferred()
+        armDefs.push(d)
+        return d.promise
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) })
+    })
+    const { window: win, document: doc } = dom
+    const scrollport = doc.createElement('div')
+    scrollport.setAttribute('data-sidebar-scrollport', '')
+    const nav = doc.createElement('nav')
+    const moreAnchor = doc.createElement('div')
+    const moreBtn = doc.createElement('button')
+    moreBtn.className = 'wtg9ga_panelRow'
+    moreBtn.setAttribute('aria-haspopup', 'menu')
+    moreBtn.textContent = '更多'
+    moreAnchor.appendChild(moreBtn)
+    nav.appendChild(moreAnchor)
+    const wsSlot = doc.createElement('div')
+    wsSlot.setAttribute('data-slot', 'sidebar.workspaces')
+    scrollport.appendChild(nav)
+    scrollport.appendChild(wsSlot)
+    doc.body.appendChild(scrollport)
+
+    const sandbox = {
+      window: win,
+      document: doc,
+      fetch: win.fetch,
+      MutationObserver: win.MutationObserver,
+      AbortController: win.AbortController,
+      console,
+      Date,
+      Math,
+      Object,
+      Array,
+      String,
+      Number,
+      Boolean,
+      RegExp,
+      JSON,
+      Promise,
+      Error,
+    }
+    vm.runInNewContext(uiSource, sandbox, { filename: 'ui.js' })
+    await flushMicrotasks()
+
+    const trigger = doc.querySelector('.dsh-aw-trigger')
+    const menu = doc.querySelector('.dsh-aw-menu')
+    const menuErr = doc.querySelector('.dsh-aw-menu-err')
+    trigger.dispatchEvent({ type: 'click', stopPropagation() {} })
+    assert.ok(menu.classList.contains('open'))
+
+    // Click shutdown (req 1), then click restart (req 2) before req 1 finishes
+    const shutdownItem = doc.querySelector('.dsh-aw-item[data-mode="shutdown"]')
+    const restartItem = doc.querySelector('.dsh-aw-item[data-mode="restart"]')
+    shutdownItem.dispatchEvent({ type: 'click' })
+    restartItem.dispatchEvent({ type: 'click' })
+    assert.strictEqual(armDefs.length, 2)
+
+    // Newer req 2 fails first with HTTP 409 -> displays error and keeps menu open
+    armDefs[1].resolve({
+      ok: false,
+      status: 409,
+      json: async () => Object.assign({}, idlePayload, { ok: false, error: '残留取消进程仍在运行' }),
+    })
+    await flushMicrotasks()
+    assert.ok(menu.classList.contains('open'), 'menu must stay open on failed arm')
+    assert.ok(menuErr.classList.contains('show') && menuErr.textContent.includes('残留取消进程仍在运行'))
+
+    // Older req 1 resolves afterward with HTTP 200 -> MUST be ignored (no clearing error, no closing menu!)
+    armDefs[0].resolve({
+      ok: true,
+      status: 200,
+      json: async () => Object.assign({}, idlePayload, { ok: true, armed: true, mode: 'shutdown' }),
+    })
+    await flushMicrotasks()
+    assert.ok(menu.classList.contains('open'), 'AW-08: obsolete earlier response must NOT close menu')
+    assert.ok(menuErr.classList.contains('show') && menuErr.textContent.includes('残留取消进程仍在运行'), 'AW-08: obsolete response must NOT clear newer error')
     win.__dshAfterworkTeardown()
   }
 

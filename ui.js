@@ -7,6 +7,8 @@
   var BASE = '/api/dsh-afterwork'
   var ENTRY_ATTR = 'data-dsh-aw-entry'
   var STYLE_ID = 'dsh-aw-styles'
+  var POLL_TIMEOUT_MS = 4000
+  var CONTROL_TIMEOUT_MS = 10000
 
   var MODES = [
     {
@@ -85,9 +87,11 @@
   var menuFooterEl = null
   var menuCountdownEl = null
   var menuErrEl = null
+  var toastStackEl = null
   var bannerEl = null
   var bannerErrEl = null
   var noteEl = null
+  var srAlertEl = null
 
   var noteTimer = null
   var attachTimer = null
@@ -98,6 +102,18 @@
   var observedNav = null
   var observedRefBtn = null
 
+  var stateSeq = 0
+  var lastAppliedSeq = 0
+  var activePollSeq = 0
+  var pollInFlight = false
+  var pollController = null
+  var inflightControlCount = 0
+  var activeControllers = []
+  var lastAnnouncedKey = ''
+  var lastAnnouncedError = ''
+  var lastAnnouncedCountdownState = 'idle'
+  var announcedMilestones = {}
+
   var TRANSIENT_NATIVE_CLASS_RE = /^(?:is-|has-)?(?:active|open|opened|expanded|selected|pressed|checked|current|focus|focused|hover|hovered|disabled)$|(?:^|[_-])(?:active|open|opened|expanded|selected|pressed|checked|focus|focused|hover|hovered|disabled)$/i
 
   function isOsPowerMode(m) {
@@ -106,7 +122,7 @@
 
   function hasPendingOsSchedule(s) {
     var activeMode = (s.state === 'countdown' || s.state === 'fired') && s.countdownMode ? s.countdownMode : s.mode
-    if (s.osScheduleState === 'scheduled' || s.osScheduleState === 'pending') return true
+    if (s.osScheduleState === 'scheduled' || s.osScheduleState === 'pending' || s.osScheduleState === 'uncertain') return true
     return (s.state === 'countdown' || s.state === 'fired') && isOsPowerMode(activeMode)
   }
 
@@ -177,24 +193,170 @@
     return el
   }
 
+  function getAbortControllerCtor() {
+    if (typeof window.AbortController === 'function') return window.AbortController
+    if (typeof AbortController === 'function') return AbortController
+    return null
+  }
+
+  function registerController(ctrl) {
+    if (ctrl) activeControllers.push(ctrl)
+  }
+
+  function unregisterController(ctrl) {
+    if (!ctrl) return
+    var idx = activeControllers.indexOf(ctrl)
+    if (idx !== -1) activeControllers.splice(idx, 1)
+  }
+
+  function abortControllerSafe(ctrl) {
+    if (!ctrl) return
+    try { if (typeof ctrl.abort === 'function') ctrl.abort() } catch (e) { /* ignore */ }
+  }
+
+  function fetchJsonWithTimeout(url, init, timeoutMs, opts) {
+    var cfgOpts = opts || {}
+    var Ctor = getAbortControllerCtor()
+    var ctrl = Ctor ? new Ctor() : null
+    var reqInit = Object.assign({}, init || {})
+    if (ctrl && ctrl.signal) reqInit.signal = ctrl.signal
+    registerController(ctrl)
+    if (typeof cfgOpts.onCreated === 'function') cfgOpts.onCreated(ctrl)
+
+    var settled = false
+    var timedOut = false
+    var timerId = null
+
+    return new Promise(function (resolve, reject) {
+      function finish(fn, val) {
+        if (settled) return
+        settled = true
+        if (timerId !== null) {
+          window.clearTimeout(timerId)
+          timerId = null
+        }
+        unregisterController(ctrl)
+        fn(val)
+      }
+
+      if (timeoutMs > 0) {
+        timerId = window.setTimeout(function () {
+          timerId = null
+          timedOut = true
+          abortControllerSafe(ctrl)
+          var err = new Error('请求超时')
+          err.timedOut = true
+          finish(reject, err)
+        }, timeoutMs)
+      }
+
+      if (ctrl && ctrl.signal && typeof ctrl.signal.addEventListener === 'function') {
+        ctrl.signal.addEventListener('abort', function () {
+          if (!timedOut) {
+            var err = new Error('请求已中止')
+            err.aborted = true
+            finish(reject, err)
+          }
+        })
+      }
+
+      var reqPromise
+      try {
+        reqPromise = Promise.resolve(fetch(url, reqInit))
+      } catch (syncErr) {
+        finish(reject, syncErr)
+        return
+      }
+
+      reqPromise.then(function (res) {
+        if (settled) return
+        if (!res) {
+          finish(resolve, { ok: false, status: 0, data: null })
+          return
+        }
+        if (res.status === 404 || (cfgOpts.skipErrorBody && !res.ok)) {
+          finish(resolve, { ok: Boolean(res.ok), status: res.status, data: null })
+          return
+        }
+        if (typeof res.json !== 'function') {
+          finish(resolve, { ok: Boolean(res.ok), status: res.status, data: null })
+          return
+        }
+        // Keep timeout & AbortController active through response-body consumption (R5).
+        var jsonPromise
+        try {
+          jsonPromise = Promise.resolve(res.json())
+        } catch (jsonSyncErr) {
+          if (cfgOpts.requireValidJson) {
+            finish(reject, jsonSyncErr)
+            return
+          }
+          finish(resolve, { ok: Boolean(res.ok), status: res.status, data: null })
+          return
+        }
+        jsonPromise.then(function (data) {
+          finish(resolve, { ok: Boolean(res.ok), status: res.status, data: data })
+        }, function (jsonErr) {
+          if (timedOut) {
+            var tErr = new Error('请求超时')
+            tErr.timedOut = true
+            finish(reject, tErr)
+            return
+          }
+          if (cfgOpts.requireValidJson) {
+            finish(reject, jsonErr)
+            return
+          }
+          finish(resolve, { ok: Boolean(res.ok), status: res.status, data: null })
+        })
+      }, function (err) {
+        if (timedOut) {
+          var tErr = new Error('请求超时')
+          tErr.timedOut = true
+          finish(reject, tErr)
+          return
+        }
+        finish(reject, err)
+      })
+    })
+  }
+
   function postJson(endpoint, body) {
+    var reqSeq = ++stateSeq
+    inflightControlCount += 1
+    var released = false
+    function releaseControl() {
+      if (released) return
+      released = true
+      inflightControlCount = Math.max(0, inflightControlCount - 1)
+    }
+
+    if (pollController) {
+      var prevPoll = pollController
+      pollController = null
+      pollInFlight = false
+      abortControllerSafe(prevPoll)
+    }
+
     var init = { method: 'POST', headers: {} }
     if (body !== undefined) {
       init.headers['content-type'] = 'application/json'
       init.body = JSON.stringify(body)
     }
-    return fetch(BASE + endpoint, init)
-      .then(function (r) {
-        return r.json().catch(function () { return null }).then(function (data) {
-          return { ok: r.ok, status: r.status, data: data }
-        })
+    return fetchJsonWithTimeout(BASE + endpoint, init, CONTROL_TIMEOUT_MS)
+      .then(function (res) {
+        releaseControl()
+        return { ok: res.ok, status: res.status, data: res.data, reqSeq: reqSeq }
       })
       .catch(function (err) {
+        releaseControl()
         return {
           ok: false,
           status: 0,
           data: null,
-          networkError: err && err.message ? err.message : '网络请求失败',
+          reqSeq: reqSeq,
+          aborted: Boolean(err && err.aborted),
+          networkError: (err && err.timedOut) ? '请求超时' : (err && err.message ? err.message : '网络请求失败'),
         }
       })
   }
@@ -280,7 +442,8 @@
       '.dsh-aw-cancel-btn:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#4d88ff));outline-offset:2px;}',
       '.dsh-aw-menu-foot{padding:4px 8px 2px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,rgba(160,160,175,.8));}',
 
-      '.dsh-aw-toast{position:fixed;top:16px;right:16px;z-index:2147483250;display:none;box-sizing:border-box;width:324px;max-width:calc(100vw - 32px);',
+      '.dsh-aw-toast-stack{position:fixed;top:16px;right:16px;z-index:2147483250;display:flex;flex-direction:column;gap:10px;width:324px;max-width:calc(100vw - 32px);pointer-events:none;}',
+      '.dsh-aw-toast{position:relative;pointer-events:auto;display:none;box-sizing:border-box;width:100%;',
       'padding:14px 16px;border:0;border-radius:var(--dsw-radius-lg,12px);',
       'background:var(--dsw-menu-surface-fill,var(--dsw-alias-bg-layer-2,rgba(20,20,25,.95)));',
       'backdrop-filter:var(--dsw-menu-backdrop-filter,blur(12px));-webkit-backdrop-filter:var(--dsw-menu-backdrop-filter,blur(12px));',
@@ -298,15 +461,26 @@
       'background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.28);}',
       '.dsh-aw-toast-err.show{display:block;}',
       '.dsh-aw-toast-actions{display:flex;align-items:center;gap:8px;}',
+      '.dsh-aw-sr-only{position:fixed;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;}',
     ].join('')
     document.head.appendChild(styleEl)
+  }
+
+  function isStaleControlResponse(res) {
+    if (tornDown || !res || res.aborted) return true
+    if (typeof res.reqSeq === 'number') {
+      if (res.reqSeq < lastAppliedSeq) return true
+      lastAppliedSeq = res.reqSeq
+    }
+    return false
   }
 
   function handleCancelClick() {
     cancelFailureText = ''
     return postJson('/cancel').then(function (res) {
+      if (isStaleControlResponse(res)) return
       if (res.data && typeof res.data === 'object') {
-        applyState(res.data)
+        applyState(res.data, res.reqSeq)
       }
       if (!res.ok || (res.data && res.data.ok === false)) {
         var detail = (res.data && res.data.error) || res.networkError || ('HTTP ' + res.status)
@@ -459,7 +633,8 @@
           var endpoint = m.id === 'off' ? '/disarm' : '/arm'
           var payload = m.id === 'off' ? undefined : { mode: m.id }
           postJson(endpoint, payload).then(function (res) {
-            if (res.data && typeof res.data === 'object') applyState(res.data)
+            if (isStaleControlResponse(res)) return
+            if (res.data && typeof res.data === 'object') applyState(res.data, res.reqSeq)
             if (!res.ok) {
               var detail = (res.data && res.data.error) || res.networkError || ('HTTP ' + res.status)
               cancelFailureText = '操作失败：' + detail
@@ -491,7 +666,8 @@
     successToggle.addEventListener('click', function () {
       var next = !currentState.onlyOnSuccess
       postJson('/config', { onlyOnSuccess: next }).then(function (res) {
-        if (res.data && typeof res.data === 'object') applyState(res.data)
+        if (isStaleControlResponse(res)) return
+        if (res.data && typeof res.data === 'object') applyState(res.data, res.reqSeq)
         if (!res.ok) {
           var detail = (res.data && res.data.error) || res.networkError || ('HTTP ' + res.status)
           showToast('更新设置失败', detail, 'danger')
@@ -538,9 +714,13 @@
 
     document.body.appendChild(menuEl)
 
-    // Countdown banner (always visible during countdown even when dropdown is closed)
+    // Shared notification stack so secondary notices never obscure the countdown & cancel controls (L1).
+    toastStackEl = makeEl('div', 'dsh-aw-toast-stack')
+
+    // Countdown banner (always prioritized first inside the stack; role="region" avoids per-second alert spam)
     bannerEl = makeEl('div', 'dsh-aw-toast danger')
-    bannerEl.setAttribute('role', 'alert')
+    bannerEl.setAttribute('role', 'region')
+    bannerEl.setAttribute('aria-label', '自动电源操作倒计时')
     bannerEl.appendChild(makeEl('div', 't', '任务已完成'))
     bannerEl.appendChild(makeEl('div', 'b', ''))
     bannerErrEl = makeEl('div', 'dsh-aw-toast-err', '')
@@ -551,14 +731,23 @@
     cancelBtn.addEventListener('click', handleCancelClick)
     actions.appendChild(cancelBtn)
     bannerEl.appendChild(actions)
-    document.body.appendChild(bannerEl)
+    toastStackEl.appendChild(bannerEl)
 
-    // Skip / error notice toast
+    // Skip / error notice toast (stacked below the countdown banner)
     noteEl = makeEl('div', 'dsh-aw-toast warn')
     noteEl.setAttribute('role', 'status')
     noteEl.appendChild(makeEl('div', 't', '已跳过自动操作'))
     noteEl.appendChild(makeEl('div', 'b', ''))
-    document.body.appendChild(noteEl)
+    toastStackEl.appendChild(noteEl)
+
+    document.body.appendChild(toastStackEl)
+
+    // Dedicated assertive live region for controlled state-change announcements (L2)
+    srAlertEl = makeEl('div', 'dsh-aw-sr-only', '')
+    srAlertEl.setAttribute('role', 'alert')
+    srAlertEl.setAttribute('aria-live', 'assertive')
+    srAlertEl.setAttribute('aria-atomic', 'true')
+    document.body.appendChild(srAlertEl)
 
     document.addEventListener('pointerdown', onDocumentPointerDown)
     document.addEventListener('keydown', onDocumentKeyDown)
@@ -835,15 +1024,26 @@
     }, 7000)
   }
 
+  function announceAlert(key, text) {
+    if (!srAlertEl || !text || key === lastAnnouncedKey) return
+    lastAnnouncedKey = key
+    srAlertEl.textContent = text
+  }
+
   function renderState() {
     if (tornDown) return
     var s = currentState
     var activeMode = (s.state === 'countdown' || s.state === 'fired') && s.countdownMode ? s.countdownMode : s.mode
     var modeInfo = MODE_MAP[activeMode] || MODE_MAP.off
-    var remain = s.state === 'countdown' ? Math.max(0, Math.ceil(((s.deadline || 0) - Date.now()) / 1000)) : 0
+    var schedulingPending = s.state === 'countdown' && s.osScheduleState === 'pending' && !(s.deadline > 0)
+    var remain = (s.state === 'countdown' && s.deadline > 0)
+      ? Math.max(0, Math.ceil((s.deadline - Date.now()) / 1000))
+      : 0
     if (s.lastError && s.lastError.at && s.lastError.at !== lastErrorShownAt && (Date.now() - s.lastError.at) < 15000) {
       lastErrorShownAt = s.lastError.at
       if (s.lastError.op === 'cancel') {
+        cancelFailureText = s.lastError.message
+      } else if (s.lastError.op === 'schedule' && s.osScheduleState === 'uncertain') {
         cancelFailureText = s.lastError.message
       } else {
         showToast('电源操作执行失败', s.lastError.message, 'danger')
@@ -867,20 +1067,30 @@
       triggerBtn.classList.toggle('dsh-aw-countdown', s.state === 'countdown' || s.state === 'fired')
 
       if (s.state === 'countdown') {
-        titleSpan.textContent = remain > 0 ? remain + 's 后' + modeInfo.shortLabel : '正在' + modeInfo.shortLabel + '…'
-        triggerBtn.title = '任务已完成，' + (remain > 0 ? remain + ' 秒后' + modeInfo.shortLabel : '正在执行' + modeInfo.shortLabel)
+        var cdShort = schedulingPending
+          ? '正在计划' + modeInfo.shortLabel + '…'
+          : (remain > 0 ? remain + 's 后' + modeInfo.shortLabel : '正在' + modeInfo.shortLabel + '…')
+        var cdDesc = schedulingPending
+          ? '正在计划' + modeInfo.shortLabel
+          : (remain > 0 ? remain + ' 秒后' + modeInfo.shortLabel : '正在执行' + modeInfo.shortLabel)
+        titleSpan.textContent = cdShort
+        triggerBtn.title = '任务已完成，' + cdDesc
+        triggerBtn.setAttribute('aria-label', '下班助手，倒计时：' + cdDesc)
         statusDot.className = 'dsh-aw-dot countdown'
       } else if (s.state === 'fired') {
         titleSpan.textContent = '正在' + modeInfo.shortLabel + '…'
         triggerBtn.title = '正在执行' + modeInfo.shortLabel
+        triggerBtn.setAttribute('aria-label', '下班助手，正在执行' + modeInfo.shortLabel)
         statusDot.className = 'dsh-aw-dot countdown'
       } else if (s.mode !== 'off') {
         titleSpan.textContent = modeInfo.label
         triggerBtn.title = modeInfo.label + '（已开启，点击切换或关闭）'
+        triggerBtn.setAttribute('aria-label', '下班助手，已开启：' + modeInfo.label)
         statusDot.className = 'dsh-aw-dot on'
       } else {
         titleSpan.textContent = '下班助手'
         triggerBtn.title = '下班助手：任务完成后自动电源操作（未开启）'
+        triggerBtn.setAttribute('aria-label', '下班助手，当前未开启')
         statusDot.className = 'dsh-aw-dot'
       }
       renderTriggerIcon(isCollapsed ? 18 : 16)
@@ -901,11 +1111,12 @@
       var layoutChanged = false
       if (menuCountdownEl) {
         var wasCd = menuCountdownEl.classList.contains('show')
-        var showCd = s.state === 'countdown' || (s.state === 'fired' && s.osScheduleState === 'scheduled')
+        var showCd = s.state === 'countdown' || (s.state === 'fired' && (s.osScheduleState === 'scheduled' || s.osScheduleState === 'uncertain'))
         menuCountdownEl.classList.toggle('show', showCd)
         if (showCd) {
-          menuCountdownEl.querySelector('.dsh-aw-menu-cd-text').textContent =
-            remain > 0 ? remain + ' 秒后' + modeInfo.shortLabel : '即将' + modeInfo.shortLabel
+          menuCountdownEl.querySelector('.dsh-aw-menu-cd-text').textContent = schedulingPending
+            ? '正在计划' + modeInfo.shortLabel + '…'
+            : (remain > 0 ? remain + ' 秒后' + modeInfo.shortLabel : '即将' + modeInfo.shortLabel)
         }
         if (wasCd !== showCd) layoutChanged = true
       }
@@ -924,7 +1135,8 @@
           ? '当前未开启'
           : '已武装：' + modeInfo.label + '（倒计时 ' + s.countdownSec + 's）'
         var activeDesc = s.agentsAvailable === false ? '未知' : String(s.activeCount || 0)
-        menuFooterEl.textContent = statusText + ' · 活跃会话 ' + activeDesc
+        var lingerDesc = s.pendingAbortHandleCount > 0 ? (' · 残留取消进程 ' + s.pendingAbortHandleCount) : ''
+        menuFooterEl.textContent = statusText + ' · 活跃会话 ' + activeDesc + lingerDesc
       }
     }
 
@@ -932,8 +1144,9 @@
       var bannerCancelBtn = bannerEl.querySelector('.dsh-aw-cancel-btn')
       if (s.state === 'countdown') {
         bannerEl.querySelector('.t').textContent = '任务已完成'
-        bannerEl.querySelector('.b').textContent =
-          remain > 0 ? remain + ' 秒后自动' + modeInfo.shortLabel : '正在执行' + modeInfo.shortLabel + '…'
+        bannerEl.querySelector('.b').textContent = schedulingPending
+          ? '正在计划自动' + modeInfo.shortLabel + '…'
+          : (remain > 0 ? remain + ' 秒后自动' + modeInfo.shortLabel : '正在执行' + modeInfo.shortLabel + '…')
         bannerCancelBtn.style.display = 'inline-block'
         bannerCancelBtn.textContent = cancelFailureText ? '重试取消' : ('取消' + modeInfo.shortLabel)
         bannerEl.classList.add('show')
@@ -941,9 +1154,9 @@
         bannerEl.querySelector('.t').textContent = '正在执行' + modeInfo.shortLabel
         bannerEl.querySelector('.b').textContent =
           (activeMode === 'shutdown' || activeMode === 'restart')
-            ? (cancelFailureText ? '取消指令失败，系统仍计划执行' + modeInfo.shortLabel : '系统指令已生效，无法取消')
+            ? ((cancelFailureText || s.osScheduleState === 'uncertain') ? '取消指令失败或状态待确认，系统可能仍计划执行' + modeInfo.shortLabel : '系统指令已生效，无法取消')
             : '正在向系统发送' + modeInfo.shortLabel + '指令…'
-        bannerCancelBtn.style.display = (s.osScheduleState === 'scheduled' && cancelFailureText) ? 'inline-block' : 'none'
+        bannerCancelBtn.style.display = ((s.osScheduleState === 'scheduled' || s.osScheduleState === 'uncertain') && (cancelFailureText || s.osScheduleState === 'uncertain')) ? 'inline-block' : 'none'
         bannerCancelBtn.textContent = '重试取消'
         bannerEl.classList.add('show')
       } else {
@@ -956,15 +1169,57 @@
       }
     }
 
+    // Controlled screen-reader announcements: only on state transitions, key milestones, or new errors (L2).
+    if (s.state === 'countdown') {
+      if (lastAnnouncedCountdownState !== 'countdown') {
+        announcedMilestones = {}
+        announceAlert(
+          'cd-start:' + activeMode + ':' + (s.deadline || 0),
+          schedulingPending
+            ? '任务已完成，正在计划自动' + modeInfo.shortLabel
+            : '任务已完成，' + remain + ' 秒后自动' + modeInfo.shortLabel + '，可随时取消'
+        )
+      } else if (!schedulingPending) {
+        var milestones = [30, 10, 5]
+        for (var mIdx = 0; mIdx < milestones.length; mIdx++) {
+          var msVal = milestones[mIdx]
+          if (remain === msVal && !announcedMilestones[msVal]) {
+            announcedMilestones[msVal] = true
+            announceAlert('cd-mile:' + activeMode + ':' + (s.deadline || 0) + ':' + msVal, '距离自动' + modeInfo.shortLabel + '还剩 ' + msVal + ' 秒')
+            break
+          }
+        }
+      }
+    } else if (s.state === 'fired') {
+      if (lastAnnouncedCountdownState !== 'fired') {
+        announcedMilestones = {}
+        announceAlert('fired:' + activeMode, '正在执行自动' + modeInfo.shortLabel)
+      }
+    } else {
+      announcedMilestones = {}
+    }
+    lastAnnouncedCountdownState = s.state
+
+    if (activeErrorText && activeErrorText !== lastAnnouncedError) {
+      lastAnnouncedError = activeErrorText
+      announceAlert('err:' + activeErrorText, activeErrorText)
+    } else if (!activeErrorText) {
+      lastAnnouncedError = ''
+    }
+
     if (s.lastSkip && s.lastSkip.at && s.lastSkip.at !== lastSkipShownAt && (Date.now() - s.lastSkip.at) < 8000) {
       lastSkipShownAt = s.lastSkip.at
       showToast('已跳过自动操作', s.lastSkip.reason, 'warn')
     }
   }
 
-  function applyState(next) {
+  function applyState(next, seq) {
     if (!next || typeof next !== 'object') return
-    if (next.state === 'idle' && next.osScheduleState !== 'scheduled') {
+    if (typeof seq === 'number') {
+      if (seq < lastAppliedSeq) return
+      lastAppliedSeq = seq
+    }
+    if (next.state === 'idle' && next.osScheduleState !== 'scheduled' && next.osScheduleState !== 'uncertain') {
       cancelFailureText = ''
     }
     currentState = Object.assign({}, currentState, next)
@@ -973,34 +1228,59 @@
 
   function tick() {
     if (tornDown) return
-    fetch(BASE + '/state', { cache: 'no-store' })
-      .then(function (r) {
-        if (tornDown) return null
-        if (r.status === 404) {
+    // Keep countdown display advancing locally even while a network request is pending or hung (M3).
+    if (currentState.state === 'countdown') {
+      renderState()
+    }
+    // Avoid overlapping polls or racing against in-flight control mutations (M2 + M3).
+    if (pollInFlight || inflightControlCount > 0) return
+
+    pollInFlight = true
+    var mySeq = ++stateSeq
+    activePollSeq = mySeq
+    var myController = null
+    var pollReleased = false
+    function releasePoll() {
+      if (pollReleased) return
+      pollReleased = true
+      if (pollController === myController) pollController = null
+      if (activePollSeq === mySeq) pollInFlight = false
+    }
+
+    fetchJsonWithTimeout(BASE + '/state', { cache: 'no-store' }, POLL_TIMEOUT_MS, {
+      skipErrorBody: true,
+      requireValidJson: true,
+      onCreated: function (ctrl) {
+        myController = ctrl
+        pollController = ctrl
+      },
+    })
+      .then(function (res) {
+        releasePoll()
+        if (tornDown || mySeq !== stateSeq) return
+        if (res.status === 404) {
           if (hasPendingOsSchedule(currentState)) {
             pollFailureCount += 1
             renderState()
-            return null
+            return
           }
           consecutive404Count += 1
           if (consecutive404Count >= 3) teardown()
-          return null
+          return
         }
         consecutive404Count = 0
-        if (!r.ok) {
+        if (!res.ok) {
           pollFailureCount += 1
           renderState()
-          return null
+          return
         }
-        return r.json()
-      })
-      .then(function (data) {
-        if (tornDown || !data) return
+        if (!res.data || typeof res.data !== 'object') return
         pollFailureCount = 0
-        applyState(data)
+        applyState(res.data, mySeq)
       })
-      .catch(function () {
-        if (tornDown) return
+      .catch(function (err) {
+        releasePoll()
+        if (tornDown || mySeq !== stateSeq || (err && err.aborted)) return
         pollFailureCount += 1
         renderState()
       })
@@ -1010,6 +1290,14 @@
     if (tornDown) return
     tornDown = true
     menuOpen = false
+    pollInFlight = false
+    pollController = null
+
+    var toAbort = activeControllers.slice()
+    activeControllers = []
+    for (var a = 0; a < toAbort.length; a++) {
+      abortControllerSafe(toAbort[a])
+    }
 
     if (pollInterval !== null) { window.clearInterval(pollInterval); pollInterval = null }
     if (attachTimer !== null) { window.clearTimeout(attachTimer); attachTimer = null }
@@ -1025,14 +1313,14 @@
     window.removeEventListener('resize', onWindowResize)
     window.removeEventListener('scroll', onWindowScroll, true)
 
-    var owned = [entryWrap, menuEl, bannerEl, noteEl, styleEl]
+    var owned = [entryWrap, menuEl, toastStackEl, srAlertEl, styleEl]
     for (var i = 0; i < owned.length; i++) {
       if (owned[i] && owned[i].parentNode) {
         owned[i].parentNode.removeChild(owned[i])
       }
     }
     entryWrap = triggerBtn = glyphSpan = titleSpan = statusDot = null
-    menuEl = menuFooterEl = menuCountdownEl = menuErrEl = bannerEl = bannerErrEl = noteEl = styleEl = null
+    menuEl = menuFooterEl = menuCountdownEl = menuErrEl = toastStackEl = bannerEl = bannerErrEl = noteEl = srAlertEl = styleEl = null
     mirroredBtnClasses = []
     window.__dshAfterworkLoaded = false
   }

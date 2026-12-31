@@ -43,6 +43,14 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Verify helper script syntax & startup
+        shell: bash
+        run: |
+          node --check scripts/submit-to-awesome.mjs
+          OUT=$(GH_TOKEN="" node scripts/submit-to-awesome.mjs 2>&1 || true)
+          echo "$OUT"
+          echo "$OUT" | grep -q "GH_TOKEN not set"
+
       - name: Check package tarball contents
         run: npm pack --dry-run
 

@@ -16,7 +16,7 @@ Running long tasks (migrations, code generation, test suites, overnight jobs)? O
   - **Restart** (`shutdown /r /t ...`)
   - **Sleep** (`SetSuspendState(Suspend)` via PowerShell after a cancellable countdown; resets to off ~5 s after the command exits cleanly)
   - **Hibernate** (`shutdown /h` after a cancellable countdown; resets to off ~5 s after the command exits cleanly)
-  - **Lock screen** (`rundll32 user32.dll,LockWorkStation` after a cancellable countdown; resets to off ~5 s after the command exits cleanly)
+  - **Lock screen** (`user32.dll` `LockWorkStation()` via PowerShell with return-value check after a cancellable countdown; resets to off ~5 s after the command exits cleanly)
   - **Off** (disable)
 - **Live "Only on success" toggle** inside the dropdown: skips execution with a notice if any root session errored in the batch (errors stay preserved across mid-batch mode switches).
 - **Cancellable countdown & safety guards**:
@@ -86,6 +86,8 @@ Edit your profile's `cordis.patch.yml`:
     countdownSec: 60      # countdown seconds (10–600, default 60)
     marginSec: 5          # extra slack on OS `shutdown /t` (0–60, default 5)
     onlyOnSuccess: true   # skip when a root session errors in the batch
+    # trustedOrigins:     # optional explicit allowlist for non-loopback reverse-proxy Web UI origins
+    #   - https://dsh.example.com
 ```
 
 ## Log

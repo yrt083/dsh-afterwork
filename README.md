@@ -16,7 +16,7 @@
   - **完成后重启**（`shutdown /r /t ...`）
   - **完成后睡眠**（倒计时结束后通过 `SetSuspendState(Suspend)` 进入低功耗睡眠）
   - **完成后休眠**（倒计时结束后 `shutdown /h`）
-  - **完成后锁屏**（倒计时结束后 `rundll32 user32.dll,LockWorkStation`）
+  - **完成后锁屏**（倒计时结束后通过 PowerShell 调用 Win32 `LockWorkStation()` 并校验返回值）
   - **关闭自动操作**
 - **「仅全部成功时执行」实时开关**：下拉菜单内一键切换；开启时若本批次有 root 会话出错则跳过执行并提示，模式保持武装
 - **可取消倒计时与异常保护**：
@@ -95,6 +95,8 @@ dsh plugin --profile web remove dsh-afterwork
     countdownSec: 60      # 倒计时秒数（10–600，默认 60）
     marginSec: 5          # 系统 shutdown /t 额外余量（0–60，默认 5）
     onlyOnSuccess: true   # 仅成功时执行（false = 完成即执行，含出错）
+    # trustedOrigins:     # 可选：通过非回环反向代理访问 Web UI 时显式放行的 Origin
+    #   - https://dsh.example.com
 ```
 
 ## 行为细节
@@ -105,7 +107,7 @@ dsh plugin --profile web remove dsh-afterwork
 | 成功判定 | 本批次无 root 会话 `agent/error`（仅 `onlyOnSuccess: true` 时），切换模式不丢失同批次错误 |
 | 倒计时 | `countdownSec` 秒，顶部通知卡片与菜单内实时显示，可随时取消 |
 | 关机 / 重启 | 倒计时开始时串行下发 `shutdown /s /t` 或 `/r /t`，取消时等待确认后执行 `shutdown /a` |
-| 睡眠 / 休眠 / 锁屏 | 倒计时结束时执行睡眠（`SetSuspendState(Suspend)`）、`shutdown /h` 或 `LockWorkStation`；下发前随时可取消，命令成功退出约 5 秒后自动重置为关闭（睡眠/休眠通常在唤醒返回后重置，锁屏在指令退出后重置） |
+| 睡眠 / 休眠 / 锁屏 | 倒计时结束时执行睡眠（`SetSuspendState(Suspend)`）、`shutdown /h` 或 `LockWorkStation()`（校验 Win32 返回值）；下发前随时可取消，命令成功退出约 5 秒后自动重置为关闭（睡眠/休眠通常在唤醒返回后重置，锁屏在指令退出后重置） |
 | 取消方式 | 点击取消按钮（退出模式）/ 倒计时内有新任务开始（保持模式） |
 
 ## 运行日志
