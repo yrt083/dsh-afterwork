@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.4.0 (2027-01-01)
+
+- DSH versions with client hot loading now install and update the sidebar menu in open windows without a restart. Select the power action again after updating.
+- The client retries while the host replaces its routes and removes old menus and polling timers on reload. Older DSH versions can still load the menu on page startup.
+
 ## v0.3.0 (2026-12-31)
 
 - Added **Screen off** to turn off the display after tasks finish while Windows keeps running. You can cancel during the countdown.

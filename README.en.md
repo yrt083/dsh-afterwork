@@ -47,7 +47,7 @@ dsh plugin --profile web add dsh-afterwork
 
 > Inside DSH Desktop's built-in terminal you can also run `dsh plugin add dsh-afterwork` (specify `--profile desktop` or `--profile web` if no default profile is configured).
 
-Restart DSH to activate.
+On DSH versions with client hot loading, the menu appears automatically when enabled.
 
 ### Option 2: Install from local source (Development)
 
@@ -59,6 +59,7 @@ dsh plugin --profile desktop add ./dsh-afterwork
 ### Update
 
 - **Installed from npm**: open DSH sidebar **Plugins** → select `dsh-afterwork` → check and update in the **Version** section.
+- DSH versions with client hot loading replace the menu in open windows without a restart. Updates reset the power action to off, so select the mode again after updating.
 - **Previously installed from local path or GitHub**: uninstall the old copy first (`dsh plugin --profile desktop remove dsh-afterwork`, or `dsh plugin --profile web remove dsh-afterwork` for Web), then reinstall `dsh-afterwork` from npm.
 
 ### Uninstall
@@ -105,7 +106,7 @@ npm test
 
 - **Windows only**: relies on Windows power commands; stays inert with a log entry on other platforms.
 - Armed state is kept in memory: resets to off when DSH restarts.
-- Restart DSH Desktop (or reload the Web UI) after first install so the injected UI script loads.
+- On older versions without client hot loading, reload the Web UI or restart DSH Desktop after installing or updating.
 
 ## Credits
 

@@ -1,7 +1,15 @@
 /* global window, document, fetch, MutationObserver, ResizeObserver */
 (function () {
   'use strict'
-  if (window.__dshAfterworkLoaded) return
+  // Only the current client can replace a running UI, including a legacy index injection.
+  var owner = document.currentScript && document.currentScript.__dshAfterworkOwner
+  if (owner) {
+    if (owner.disposed || window.__dshAfterworkClient !== owner) return
+    if (window.__dshAfterworkTeardown) window.__dshAfterworkTeardown()
+    owner.teardown = teardown
+  } else if (window.__dshAfterworkClient || window.__dshAfterworkLoaded) {
+    return
+  }
   window.__dshAfterworkLoaded = true
 
   var BASE = '/api/dsh-afterwork'
@@ -1300,6 +1308,7 @@
   function teardown() {
     if (tornDown) return
     tornDown = true
+    document.removeEventListener('DOMContentLoaded', mount)
     menuOpen = false
     pollInFlight = false
     pollController = null

@@ -49,7 +49,7 @@ dsh plugin --profile web add dsh-afterwork
 
 > 在 DSH Desktop 内置终端中可直接运行 `dsh plugin add dsh-afterwork`（如未配置默认 profile，请显式指定 `--profile desktop` 或 `--profile web`）。
 
-重启 DSH 后生效：左侧栏工作区上方、「更多」选项上面会出现 **「下班助手」** 入口。
+在支持客户端热加载的 DSH 中，启用后左侧栏「更多」上方会自动出现 **「下班助手」** 入口。
 
 ### 方式二：本地源码安装（开发/调试）
 
@@ -61,6 +61,7 @@ dsh plugin --profile desktop add ./dsh-afterwork
 ### 更新
 
 - **已通过 npm 安装**：打开 DSH 侧边栏「插件」→ 点击 `dsh-afterwork` → 在「版本」区块检查并一键更新到最新版本。
+- 支持客户端热加载的 DSH 会自动替换已打开窗口里的菜单，无需重启。更新会重置自动操作，更新后请重新选择模式。
 - **此前通过本地路径或 GitHub 安装**：先在插件管理中卸载旧版（或执行 `dsh plugin --profile desktop remove dsh-afterwork`，Web 版为 `dsh plugin --profile web remove dsh-afterwork`），再按方式一从 npm 重新安装即可启用内置版本更新。
 
 ### 卸载
@@ -127,7 +128,7 @@ npm test
 
 - **仅支持 Windows**：依赖 Windows 系统电源命令；其他平台插件保持惰性并记录日志
 - 模式状态保存在内存中：DSH 重启后默认关闭，需重新在侧边栏菜单开启
-- 首次安装后需重启 DSH 桌面端（或刷新 Web 页面）加载注入脚本
+- 如果旧版 DSH 不支持客户端热加载，安装或更新后请刷新页面或重启桌面端。
 
 ## 致谢与参考
 

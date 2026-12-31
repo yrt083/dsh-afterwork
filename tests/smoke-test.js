@@ -297,6 +297,9 @@ function createMockDom(fetchImpl) {
       this.children.splice(idx, 0, child)
       return child
     }
+    remove() {
+      if (this.parentElement) this.parentElement.removeChild(this)
+    }
     removeChild(child) {
       const idx = this.children.indexOf(child)
       if (idx === -1) throw new Error('Node to remove is not a child')
@@ -552,6 +555,58 @@ function createMockDom(fetchImpl) {
 }
 
 async function runTests() {
+  // Upgrade a live, index-injected UI, including a failed load and a late old script.
+  {
+    const client = await import('dsh-afterwork/client')
+    const dom = createMockDom(async () => ({ ok: true, status: 200, json: async () => ({ state: 'idle' }) }))
+    const { window, document } = dom
+    const sandbox = { window, document, fetch: window.fetch, MutationObserver: window.MutationObserver }
+    function execute(script) {
+      document.currentScript = script
+      vm.runInNewContext(uiSource, sandbox)
+      document.currentScript = null
+      if (script) script.onload()
+    }
+    function enable() {
+      let dispose
+      client.apply({ effect(setup) { dispose = setup() } })
+      return dispose
+    }
+    global.window = window
+    global.document = document
+    try {
+      execute(null)
+      const legacy = window.__dshAfterworkTeardown
+      const first = enable()
+      document.head.querySelector('script').onerror()
+      assert.strictEqual(window.__dshAfterworkTeardown, legacy)
+      dom.flushTimeouts()
+      const retry = document.head.querySelector('script')
+      assert.strictEqual(retry.src, '/api/dsh-afterwork/ui.js')
+      execute(retry)
+      assert.notStrictEqual(window.__dshAfterworkTeardown, legacy)
+      assert.strictEqual(dom.intervals.size, 1)
+      const second = enable()
+      const stale = document.head.querySelector('script')
+      second()
+      const third = enable()
+      execute(document.head.querySelector('script'))
+      const latest = window.__dshAfterworkTeardown
+      first()
+      execute(stale)
+      execute(null)
+      assert.strictEqual(window.__dshAfterworkTeardown, latest)
+      assert.strictEqual(dom.intervals.size, 1)
+      third()
+      assert.strictEqual(dom.intervals.size, 0)
+      assert.strictEqual(window.__dshAfterworkLoaded, false)
+      assert.strictEqual(document.head.querySelector('script'), null)
+    } finally {
+      delete global.window
+      delete global.document
+    }
+  }
+
   // 0. Non-win32 platform stays inert
   {
     const h = createHarness()
