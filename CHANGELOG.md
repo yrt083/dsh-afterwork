@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.4.1 (2027-01-01)
+
+- Fixed a client loading error in v0.4.0 that could leave the sidebar menu missing until DSH restarted. The client now registers directly with the DSH module loader.
+
 ## v0.4.0 (2027-01-01)
 
 - DSH versions with client hot loading now install and update the sidebar menu in open windows without a restart. Select the power action again after updating.
