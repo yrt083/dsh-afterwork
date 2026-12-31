@@ -1,7 +1,7 @@
 {
   "name": "dsh-afterwork",
-  "version": "0.2.0",
-  "description": "DSH Afterwork — Automatically shut down, restart, sleep, hibernate, or lock Windows after DeepSeek Harness tasks complete. Native sidebar dropdown for DSH 0.4.x Desktop & Web. 下班助手：任务完成后自动关机/重启/睡眠/休眠/锁屏。",
+  "version": "0.3.0",
+  "description": "DSH Afterwork — Automatically shut down, restart, sleep, hibernate, lock, or turn off the display on Windows after DeepSeek Harness tasks complete. Native sidebar dropdown for DSH 0.4.x Desktop & Web. 下班助手：任务完成后自动关机/重启/睡眠/休眠/锁屏/息屏。",
   "main": "index.js",
   "files": [
     "index.js",
@@ -24,6 +24,7 @@
     "sleep",
     "hibernate",
     "lock",
+    "screenoff",
     "power",
     "task-complete",
     "auto-shutdown",
@@ -50,7 +51,7 @@
   "dsh": {
     "manifestVersion": 1,
     "displayName": "下班助手 (Afterwork)",
-    "description": "在左侧工作区上方提供下拉菜单，支持全部任务完成后自动关机、重启、睡眠、休眠或锁屏。",
+    "description": "在左侧工作区上方提供下拉菜单，支持全部任务完成后自动关机、重启、睡眠、休眠、锁屏或息屏。",
     "bundle": {
       "patch": "./cordis.patch.yml"
     }

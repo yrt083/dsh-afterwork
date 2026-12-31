@@ -47,6 +47,13 @@
       icon: 'lock',
     },
     {
+      id: 'screenoff',
+      label: '完成后息屏',
+      shortLabel: '息屏',
+      desc: '全部任务完成后关闭显示器，电脑继续运行',
+      icon: 'monitor',
+    },
+    {
       id: 'off',
       label: '关闭自动操作',
       shortLabel: '关闭',
@@ -66,8 +73,8 @@
     osScheduleState: 'none',
     localExecState: 'none',
     deadline: 0,
-    countdownSec: 60,
-    onlyOnSuccess: true,
+    countdownSec: 30,
+    onlyOnSuccess: false,
     agentsAvailable: true,
     activeCount: 0,
     rootCount: 0,
@@ -177,6 +184,10 @@
     } else if (kind === 'lock') {
       add('rect', { x: '4', y: '11', width: '16', height: '10', rx: '2' })
       add('path', { d: 'M8 11V7a4 4 0 0 1 8 0v4' })
+    } else if (kind === 'monitor') {
+      add('rect', { x: '3', y: '4', width: '18', height: '12', rx: '2' })
+      add('path', { d: 'M8 20h8' })
+      add('path', { d: 'M12 16v4' })
     } else if (kind === 'off') {
       add('circle', { cx: '12', cy: '12', r: '9' })
       add('path', { d: 'M5.6 5.6l12.8 12.8' })
@@ -442,7 +453,7 @@
       '.dsh-aw-cancel-btn:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#4d88ff));outline-offset:2px;}',
       '.dsh-aw-menu-foot{padding:4px 8px 2px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,rgba(160,160,175,.8));}',
 
-      '.dsh-aw-toast-stack{position:fixed;top:16px;right:16px;z-index:2147483250;display:flex;flex-direction:column;gap:10px;width:324px;max-width:calc(100vw - 32px);pointer-events:none;}',
+      '.dsh-aw-toast-stack{position:fixed;bottom:16px;right:16px;z-index:2147483250;display:flex;flex-direction:column;gap:10px;width:324px;max-width:calc(100vw - 32px);pointer-events:none;}',
       '.dsh-aw-toast{position:relative;pointer-events:auto;display:none;box-sizing:border-box;width:100%;',
       'padding:14px 16px;border:0;border-radius:var(--dsw-radius-lg,12px);',
       'background:var(--dsw-menu-surface-fill,var(--dsw-alias-bg-layer-2,rgba(20,20,25,.95)));',
@@ -655,7 +666,7 @@
     var successToggle = makeEl('button', 'dsh-aw-toggle')
     successToggle.type = 'button'
     successToggle.setAttribute('role', 'menuitemcheckbox')
-    successToggle.setAttribute('aria-checked', 'true')
+    successToggle.setAttribute('aria-checked', 'false')
     successToggle.setAttribute('data-dsh-aw-only-success', '1')
     var toggleBody = makeEl('span', 'dsh-aw-item-body')
     toggleBody.appendChild(makeEl('span', 'dsh-aw-item-label', '仅全部成功时执行'))

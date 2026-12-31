@@ -6,7 +6,7 @@ English | [中文](README.md)
 
 > Wrap up your tasks and clock out automatically — a zero-dependency Windows power-action plugin for DeepSeek Harness `0.4.x` Desktop & Web.
 
-Running long tasks (migrations, code generation, test suites, overnight jobs)? Open the **Afterwork (下班助手)** dropdown directly above **More / 更多** in the left sidebar, pick your post-task power action, and let Windows shut down, restart, sleep, hibernate, or lock once all tasks finish — with a cancellable countdown.
+Running long tasks (migrations, code generation, test suites, overnight jobs)? Open the **Afterwork (下班助手)** dropdown directly above **More / 更多** in the left sidebar, pick your post-task power action, and let Windows shut down, restart, sleep, hibernate, lock, or turn off the display once all tasks finish — with a cancellable countdown.
 
 ## Features
 
@@ -17,6 +17,7 @@ Running long tasks (migrations, code generation, test suites, overnight jobs)? O
   - **Sleep** (`SetSuspendState(Suspend)` via PowerShell after a cancellable countdown; resets to off ~5 s after the command exits cleanly)
   - **Hibernate** (`shutdown /h` after a cancellable countdown; resets to off ~5 s after the command exits cleanly)
   - **Lock screen** (`user32.dll` `LockWorkStation()` via PowerShell with return-value check after a cancellable countdown; resets to off ~5 s after the command exits cleanly)
+  - **Screen off** (`user32.dll` `SendMessageTimeout(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2, SMTO_ABORTIFHUNG, 5000)` via PowerShell to turn off the display while keeping the PC running; resets to off ~5 s after the command exits cleanly)
   - **Off** (disable)
 - **Live "Only on success" toggle** inside the dropdown: skips execution with a notice if any root session errored in the batch (errors stay preserved across mid-batch mode switches).
 - **Cancellable countdown & safety guards**:
@@ -83,9 +84,9 @@ Edit your profile's `cordis.patch.yml`:
 ```yaml
 - id: dsh-afterwork
   config:
-    countdownSec: 60      # countdown seconds (10–600, default 60)
+    countdownSec: 30      # countdown seconds (10–600, default 30)
     marginSec: 5          # extra slack on OS `shutdown /t` (0–60, default 5)
-    onlyOnSuccess: true   # skip when a root session errors in the batch
+    onlyOnSuccess: false  # skip when a root session errors in the batch (default false)
     # trustedOrigins:     # optional explicit allowlist for non-loopback reverse-proxy Web UI origins
     #   - https://dsh.example.com
 ```

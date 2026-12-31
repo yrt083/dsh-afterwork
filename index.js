@@ -1,6 +1,6 @@
 /**
  * dsh-afterwork — Automated Windows power actions after DeepSeek Harness tasks complete
- * 下班助手：任务完成后自动关机 / 重启 / 睡眠 / 休眠 / 锁屏（DeepSeek Harness 0.4.x 桌面版与 Web 版插件）
+ * 下班助手：任务完成后自动关机 / 重启 / 睡眠 / 休眠 / 锁屏 / 息屏（DeepSeek Harness 0.4.x 桌面版与 Web 版插件）
  *
  * Compatibility:
  *   - UI injection: subscribes to `webserver/index-inject` (DSH 0.4.x Desktop `dsh-app://app`
@@ -62,8 +62,8 @@ function getSurvivingAbortHandles(ctx, runtimeOpts) {
   }
   return new Set()
 }
-const ARMABLE_MODES = new Set(['shutdown', 'restart', 'sleep', 'hibernate', 'lock'])
-const VALID_MODES = new Set(['off', 'shutdown', 'restart', 'sleep', 'hibernate', 'lock'])
+const ARMABLE_MODES = new Set(['shutdown', 'restart', 'sleep', 'hibernate', 'lock', 'screenoff'])
+const VALID_MODES = new Set(['off', 'shutdown', 'restart', 'sleep', 'hibernate', 'lock', 'screenoff'])
 const MODE_LABELS = {
   off: '未开启',
   shutdown: '关机',
@@ -71,6 +71,7 @@ const MODE_LABELS = {
   sleep: '睡眠',
   hibernate: '休眠',
   lock: '锁屏',
+  screenoff: '息屏',
 }
 // Use .NET Application.SetSuspendState(PowerState.Suspend) instead of `rundll32 powrprof.dll,SetSuspendState`:
 // rundll32 passes an HWND as the first argument (bHibernate), which triggers hibernation when hibernation is enabled.
@@ -88,6 +89,16 @@ const LOCK_PS_COMMAND = [
   "Add-Type -Namespace DshAfterwork -Name NativeMethods -MemberDefinition ('[DllImport(' + $q + 'user32.dll' + $q + ', SetLastError = true)] public static extern bool LockWorkStation();')",
   "if (-not [DshAfterwork.NativeMethods]::LockWorkStation()) { $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error(); [Console]::Error.WriteLine('LockWorkStation returned false (Win32 error ' + $err + ')'); exit 1 }",
 ].join('; ')
+// Turn off the Windows display while keeping the PC running via SendMessageTimeout(HWND_BROADCAST,
+// WM_SYSCOMMAND, SC_MONITORPOWER, 2, SMTO_ABORTIFHUNG, 5000) so hung windows cannot block exit.
+// Uses `[char]34` to avoid embedding double quotes in the Windows command-line argument.
+const SCREEN_OFF_PS_COMMAND = [
+  "$ErrorActionPreference = 'Stop'",
+  '$q = [char]34',
+  "Add-Type -Namespace DshAfterwork -Name DisplayPower -MemberDefinition ('[DllImport(' + $q + 'user32.dll' + $q + ', SetLastError = true)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);')",
+  '$result = [IntPtr]::Zero',
+  "if ([DshAfterwork.DisplayPower]::SendMessageTimeout([IntPtr]0xffff, 0x0112, [IntPtr]0xf170, [IntPtr]2, 0x0002, 5000, [ref]$result) -eq [IntPtr]::Zero) { $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error(); [Console]::Error.WriteLine('SendMessageTimeout returned 0 (Win32 error ' + $err + ')'); exit 1 }",
+].join('; ')
 const LOCAL_POWER_COMMANDS = {
   sleep: {
     cmd: 'powershell',
@@ -100,6 +111,10 @@ const LOCAL_POWER_COMMANDS = {
   lock: {
     cmd: 'powershell',
     args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', LOCK_PS_COMMAND],
+  },
+  screenoff: {
+    cmd: 'powershell',
+    args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', SCREEN_OFF_PS_COMMAND],
   },
 }
 
@@ -153,11 +168,11 @@ function normalizeConfig(raw) {
   const c = (raw && typeof raw === 'object') ? raw : {}
   return {
     /** GUI countdown seconds before power action executes. */
-    countdownSec: clampInt(c.countdownSec, 60, 10, 600),
+    countdownSec: clampInt(c.countdownSec, 30, 10, 600),
     /** Extra seconds added to OS `shutdown /t` command (startup slack). */
     marginSec: clampInt(c.marginSec, 5, 0, 60),
     /** Only run power action when the batch had no root agent/error. */
-    onlyOnSuccess: c.onlyOnSuccess !== false,
+    onlyOnSuccess: c.onlyOnSuccess === true,
     /** Optional explicit allowlist of non-loopback public Web UI origins (e.g. reverse proxy). */
     trustedOrigins: normalizeTrustedOrigins(c.trustedOrigins),
   }
@@ -387,7 +402,7 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
   // ---------- state ----------
   const initialSnap = readAgents()
   let disposed = false
-  let mode = 'off'                  // 'off' | 'shutdown' | 'restart' | 'sleep' | 'hibernate' | 'lock'
+  let mode = 'off'                  // 'off' | 'shutdown' | 'restart' | 'sleep' | 'hibernate' | 'lock' | 'screenoff'
   let state = 'idle'                // 'idle' | 'countdown' | 'fired'
   let countdownMode = null          // mode currently counting down / fired
   let countdownSnapshot = null      // immutable { countdownSec, marginSec, totalSec } snapshot for active countdown
@@ -395,7 +410,7 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
   let osScheduleExecutable = null   // exact argv[0] that succeeded for the active OS schedule
   let activeOsSchedule = null       // { handle, meta, abortedByZero, settledOk } for surviving `/s` or `/r` process
   const survivingAbortHandles = getSurvivingAbortHandles(ctx, runtimeOpts) // timed-out `/a` handles surviving termination (U1, V2)
-  let localExecState = 'none'       // 'none' | 'dispatched' (irreversible sleep/hibernate/lock spawned)
+  let localExecState = 'none'       // 'none' | 'dispatched' (irreversible sleep/hibernate/lock/screenoff spawned)
   let countdownToken = 0            // incremented on every countdown start/cancel to invalidate stale ops
   let controlSeq = 0                // monotonic arrival sequence for all explicit control requests (W1)
   let modeSeq = 0                   // latest committed mode-change / disarm intent sequence
@@ -1090,7 +1105,7 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
       return
     }
 
-    // Sleep, hibernate, and lock execute only when the countdown reaches 0 (100% cancellable until spawn).
+    // Local actions (sleep, hibernate, lock, screenoff) execute only when the countdown reaches 0 (100% cancellable until spawn).
     osScheduleState = 'none'
     localExecState = 'none'
     deadline = now() + snapCountdownSec * 1000
@@ -1273,7 +1288,7 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
    * any in-flight scheduling command so `/a` can never race ahead of `/s /t` or `/r /t`.
    * Concurrent cancellation requests for the same countdown coalesce into one operation,
    * and any manual disarm intent synchronously takes priority over automatic re-triggering.
-   * Rejects cancellation with status 409 if an irreversible local action (sleep/hibernate/lock)
+   * Rejects cancellation with status 409 if an irreversible local action (sleep/hibernate/lock/screenoff)
    * has already been spawned.
    * @param {{ disarm?: boolean }} opts
    * @returns {Promise<{ ok: boolean, status?: number, error?: string }>}
@@ -1809,7 +1824,7 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
         } else {
           const keys = Object.keys(parsed.value)
           if (keys.length !== 1 || keys[0] !== 'mode' || typeof parsed.value.mode !== 'string') {
-            return json(res, 400, { error: 'body must be { "mode": "shutdown" | "restart" | "sleep" | "hibernate" | "lock" }' })
+            return json(res, 400, { error: 'body must be { "mode": "shutdown" | "restart" | "sleep" | "hibernate" | "lock" | "screenoff" }' })
           }
           requested = parsed.value.mode
         }

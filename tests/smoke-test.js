@@ -4095,6 +4095,315 @@ async function runTests() {
     win.__dshAfterworkTeardown()
   }
 
+  // 9. Default onlyOnSuccess is OFF (false) while preserving explicit configured values
+  {
+    const rootA = { id: 'root-a', status: 'idle', inbox: { nextTurn: [], nextStep: [] } }
+
+    const hDefault = createHarness({ agents: [rootA] })
+    const disposeDefault = hDefault.apply({ countdownSec: 30, marginSec: 5 }, { platform: 'win32' })
+    assert.strictEqual((await hDefault.callRoute('/api/dsh-afterwork/state')).json().onlyOnSuccess, false, 'onlyOnSuccess should default to false')
+    await disposeDefault()
+
+    const hTrue = createHarness({ agents: [rootA] })
+    const disposeTrue = hTrue.apply({ countdownSec: 30, marginSec: 5, onlyOnSuccess: true }, { platform: 'win32' })
+    assert.strictEqual((await hTrue.callRoute('/api/dsh-afterwork/state')).json().onlyOnSuccess, true, 'explicit onlyOnSuccess: true must be preserved')
+    await disposeTrue()
+
+    const hFalse = createHarness({ agents: [rootA] })
+    const disposeFalse = hFalse.apply({ countdownSec: 30, marginSec: 5, onlyOnSuccess: false }, { platform: 'win32' })
+    assert.strictEqual((await hFalse.callRoute('/api/dsh-afterwork/state')).json().onlyOnSuccess, false, 'explicit onlyOnSuccess: false must be preserved')
+    await disposeFalse()
+
+    // UI initial switch state is OFF before the first /state poll returns,
+    // clicking sends { onlyOnSuccess: true }, and a server state with true turns it ON.
+    const configBodies = []
+    const initialStateDef = deferred()
+    const dom = createMockDom(async (url, init) => {
+      if (url.endsWith('/state')) return initialStateDef.promise
+      if (url.endsWith('/config') && init && init.method === 'POST') {
+        configBodies.push(JSON.parse(init.body))
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, onlyOnSuccess: true }),
+        }
+      }
+      return { ok: true, status: 200, json: async () => ({}) }
+    })
+    const { document: doc, window: win } = dom
+    const sandbox = {
+      window: win,
+      document: doc,
+      fetch: win.fetch,
+      MutationObserver: win.MutationObserver,
+      ResizeObserver: win.ResizeObserver,
+      AbortController: win.AbortController,
+      Date,
+      Math,
+      Object,
+      JSON,
+      Promise,
+      Error,
+      console,
+    }
+    vm.runInNewContext(uiSource, sandbox, { filename: 'ui.js' })
+    const toggle = doc.querySelector('[data-dsh-aw-only-success]')
+    assert.ok(toggle, 'onlyOnSuccess toggle should exist')
+    assert.strictEqual(toggle.getAttribute('aria-checked'), 'false', 'toggle should start unchecked before /state resolves')
+
+    toggle.dispatchEvent({ type: 'click' })
+    await flushMicrotasks()
+    assert.deepStrictEqual(configBodies, [{ onlyOnSuccess: true }], 'first toggle click from default OFF should request true')
+    assert.strictEqual(toggle.getAttribute('aria-checked'), 'true', 'toggle should reflect persisted/updated true state')
+
+    initialStateDef.resolve({ ok: true, status: 200, json: async () => ({ onlyOnSuccess: true }) })
+    await flushMicrotasks()
+    assert.strictEqual(toggle.getAttribute('aria-checked'), 'true', 'server true state should remain checked')
+    win.__dshAfterworkTeardown()
+  }
+
+  // 10. Default countdownSec is 30s (preserving explicit values) and popup is anchored bottom-right
+  {
+    const rootA = { id: 'root-a', status: 'running' }
+
+    const hDefault = createHarness({ agents: [rootA] })
+    let fakeNow = 1000000
+    const disposeDefault = hDefault.apply({}, { platform: 'win32', now: () => fakeNow })
+    assert.strictEqual((await hDefault.callRoute('/api/dsh-afterwork/state')).json().countdownSec, 30, 'countdownSec should default to 30')
+
+    await hDefault.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'shutdown' } })
+    rootA.status = 'idle'
+    hDefault.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+    assert.strictEqual(hDefault.spawned.length, 1)
+    assert.deepStrictEqual(hDefault.spawned[0].argv, ['shutdown.exe', '/s', '/t', '35'], 'default shutdown timer should use 30s + 5s margin')
+    const stAfter = (await hDefault.callRoute('/api/dsh-afterwork/state')).json()
+    assert.strictEqual(stAfter.deadline, fakeNow + 30000, 'default countdown deadline should be 30s from dispatch')
+    await disposeDefault()
+
+    const hExplicit = createHarness({ agents: [{ id: 'root-b', status: 'idle' }] })
+    const disposeExplicit = hExplicit.apply({ countdownSec: 60 }, { platform: 'win32' })
+    assert.strictEqual((await hExplicit.callRoute('/api/dsh-afterwork/state')).json().countdownSec, 60, 'explicit countdownSec: 60 must be preserved')
+    await disposeExplicit()
+
+    // UI CSS positions .dsh-aw-toast-stack at bottom-right and defaults countdownSec to 30 before /state resolves
+    const initialStateDef = deferred()
+    const dom = createMockDom(async (url) => {
+      if (url.endsWith('/state')) return initialStateDef.promise
+      return { ok: true, status: 200, json: async () => ({}) }
+    })
+    const { document: doc, window: win } = dom
+    const sandbox = {
+      window: win,
+      document: doc,
+      fetch: win.fetch,
+      MutationObserver: win.MutationObserver,
+      ResizeObserver: win.ResizeObserver,
+      AbortController: win.AbortController,
+      Date,
+      Math,
+      Object,
+      JSON,
+      Promise,
+      Error,
+      console,
+    }
+    vm.runInNewContext(uiSource, sandbox, { filename: 'ui.js' })
+    const styleEl = doc.getElementById('dsh-aw-styles')
+    assert.ok(styleEl, 'styles should be injected')
+    assert.ok(styleEl.textContent.includes('.dsh-aw-toast-stack{position:fixed;bottom:16px;right:16px;'), 'toast stack should be positioned bottom-right')
+    assert.ok(!styleEl.textContent.includes('.dsh-aw-toast-stack{position:fixed;top:16px;right:16px;'), 'toast stack should no longer be positioned top-right')
+
+    initialStateDef.resolve({ ok: true, status: 200, json: async () => ({ armed: true, mode: 'shutdown', state: 'idle' }) })
+    await flushMicrotasks()
+    const menuFoot = doc.querySelector('.dsh-aw-menu-foot')
+    assert.ok(menuFoot && menuFoot.textContent.includes('倒计时 30s'), 'UI fallback countdownSec should default to 30s')
+    win.__dshAfterworkTeardown()
+  }
+
+  // 11. Screen-off (息屏) mode: cancellable countdown, mocked local execution, error/409 guards, and UI wiring
+  {
+    const rootA = { id: 'root-a', status: 'running' }
+    let fakeNow = 2000000
+    let screenOffDone = null
+    const h = createHarness({
+      agents: [rootA],
+      spawn() {
+        return { done: screenOffDone ? screenOffDone.promise : Promise.resolve({ exitCode: 0, signal: null }) }
+      },
+    })
+    const dispose = h.apply({}, { platform: 'win32', now: () => fakeNow })
+
+    // Cancel during default 30s countdown -> never spawns screen-off command or shutdown /a
+    const armCancelRes = await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'screenoff' } })
+    assert.strictEqual(armCancelRes.status, 200)
+    assert.strictEqual(armCancelRes.json().mode, 'screenoff')
+    assert.strictEqual(armCancelRes.json().countdownSec, 30)
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+    const cdState = (await h.callRoute('/api/dsh-afterwork/state')).json()
+    assert.strictEqual(cdState.state, 'countdown')
+    assert.strictEqual(cdState.countdownMode, 'screenoff')
+    assert.strictEqual(cdState.osScheduleState, 'none')
+    assert.strictEqual(cdState.deadline, fakeNow + 30000)
+    assert.strictEqual(h.spawned.length, 0)
+
+    const cancelRes = await h.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })
+    assert.strictEqual(cancelRes.status, 200)
+    assert.strictEqual(cancelRes.json().ok, true)
+    assert.strictEqual(cancelRes.json().mode, 'off')
+    assert.strictEqual(cancelRes.json().state, 'idle')
+    assert.strictEqual(h.flushNextTimer(), false, 'cancelled screenoff timer must not fire')
+    assert.strictEqual(h.spawned.length, 0, 'cancelled screenoff must not spawn any command')
+
+    // Normal trigger -> spawns mocked PowerShell SendMessageTimeout(SC_MONITORPOWER=2) and resets after exit
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'screenoff' } })
+    rootA.status = 'running'
+    h.emit('agent/status', { agent: rootA, status: 'running' })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    await flushMicrotasks()
+    assert.strictEqual(h.spawned.length, 0)
+    assert.strictEqual(h.flushNextTimer(), true)
+    await flushMicrotasks()
+    assert.strictEqual(h.spawned.length, 1)
+    assert.strictEqual(h.spawned[0].argv[0], 'powershell.exe')
+    assert.deepStrictEqual(h.spawned[0].argv.slice(1, 7), [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command',
+    ])
+    const screenOffCmd = h.spawned[0].argv[7]
+    assert.ok(screenOffCmd.includes('SendMessageTimeout'), 'screenoff command must call Win32 SendMessageTimeout')
+    assert.ok(screenOffCmd.includes('0xffff') && screenOffCmd.includes('0x0112') && screenOffCmd.includes('0xf170') && screenOffCmd.includes('0x0002'), 'screenoff command must broadcast WM_SYSCOMMAND/SC_MONITORPOWER with SMTO_ABORTIFHUNG')
+    assert.ok(screenOffCmd.includes('GetLastWin32Error()'), 'screenoff command must check Win32 error on failure')
+    assert.ok(!screenOffCmd.includes('"'), 'screenoff command should avoid embedded double quotes')
+    assert.strictEqual(h.flushNextTimer(), true)
+    assert.strictEqual((await h.callRoute('/api/dsh-afterwork/state')).json().mode, 'off')
+
+    // Once spawned, /cancel rejects with 409; failed command resets cleanly with execute error
+    screenOffDone = deferred()
+    await h.callRoute('/api/dsh-afterwork/arm', { method: 'POST', body: { mode: 'screenoff' } })
+    rootA.status = 'running'
+    h.emit('agent/status', { agent: rootA, status: 'running' })
+    rootA.status = 'idle'
+    h.emit('agent/status', { agent: rootA, status: 'idle' })
+    assert.strictEqual(h.flushNextTimer(), true)
+    await flushMicrotasks()
+    assert.strictEqual(h.spawned.length, 2)
+    const lateCancel = await h.callRoute('/api/dsh-afterwork/cancel', { method: 'POST' })
+    assert.strictEqual(lateCancel.status, 409)
+    assert.strictEqual(lateCancel.json().localExecState, 'dispatched')
+
+    screenOffDone.resolve({ exitCode: 1, signal: null, stderr: 'SendMessageTimeout returned 0' })
+    await flushMicrotasks()
+    const failedState = (await h.callRoute('/api/dsh-afterwork/state')).json()
+    assert.strictEqual(failedState.state, 'idle')
+    assert.strictEqual(failedState.localExecState, 'none')
+    assert.ok(failedState.lastError && failedState.lastError.op === 'execute' && failedState.lastError.message.includes('息屏'))
+    await dispose()
+
+    // UI menu item, trigger label, countdown banner, and cancel flow for screenoff
+    const armBodies = []
+    let cancelCalled = 0
+    let serverState = {
+      armed: false,
+      mode: 'off',
+      countdownMode: null,
+      state: 'idle',
+      osScheduleState: 'none',
+      localExecState: 'none',
+      deadline: 0,
+      countdownSec: 30,
+      onlyOnSuccess: false,
+      agentsAvailable: true,
+      activeCount: 1,
+      rootCount: 1,
+      erroredCount: 0,
+      lastSkip: null,
+      lastError: null,
+    }
+    const dom = createMockDom(async (url, init) => {
+      if (url.endsWith('/state')) return { ok: true, status: 200, json: async () => serverState }
+      if (url.endsWith('/arm') && init && init.method === 'POST') {
+        const body = JSON.parse(init.body)
+        armBodies.push(body)
+        serverState = Object.assign({}, serverState, { armed: true, mode: body.mode })
+        return { ok: true, status: 200, json: async () => Object.assign({ ok: true }, serverState) }
+      }
+      if (url.endsWith('/cancel') && init && init.method === 'POST') {
+        cancelCalled += 1
+        serverState = Object.assign({}, serverState, { armed: false, mode: 'off', countdownMode: null, state: 'idle', deadline: 0 })
+        return { ok: true, status: 200, json: async () => Object.assign({ ok: true }, serverState) }
+      }
+      return { ok: true, status: 200, json: async () => ({}) }
+    })
+    const { document: doc, window: win } = dom
+    const sandbox = {
+      window: win,
+      document: doc,
+      fetch: win.fetch,
+      MutationObserver: win.MutationObserver,
+      ResizeObserver: win.ResizeObserver,
+      AbortController: win.AbortController,
+      Date,
+      Math,
+      Object,
+      JSON,
+      Promise,
+      Error,
+      console,
+    }
+    const nav = doc.createElement('nav')
+    const moreBtn = doc.createElement('button')
+    moreBtn.setAttribute('aria-haspopup', 'menu')
+    moreBtn.textContent = '更多'
+    nav.appendChild(moreBtn)
+    const ws = doc.createElement('div')
+    ws.setAttribute('data-slot', 'sidebar.workspaces')
+    const sidebar = doc.createElement('div')
+    sidebar.setAttribute('data-slot', 'sidebar')
+    sidebar.appendChild(nav)
+    sidebar.appendChild(ws)
+    doc.body.appendChild(sidebar)
+
+    vm.runInNewContext(uiSource, sandbox, { filename: 'ui.js' })
+    dom.flushTimeouts()
+    await flushMicrotasks()
+
+    const screenOffItem = doc.querySelector('.dsh-aw-item[data-mode="screenoff"]')
+    assert.ok(screenOffItem, 'screenoff menu item should exist')
+    assert.ok(screenOffItem.textContent.includes('完成后息屏'))
+    assert.ok(screenOffItem.textContent.includes('关闭显示器，电脑继续运行'))
+    assert.ok(screenOffItem.querySelector('svg'), 'screenoff menu item should render an icon SVG')
+
+    screenOffItem.dispatchEvent({ type: 'click' })
+    await flushMicrotasks()
+    assert.deepStrictEqual(armBodies, [{ mode: 'screenoff' }])
+    assert.strictEqual(doc.querySelector('.dsh-aw-title').textContent, '完成后息屏')
+
+    serverState = Object.assign({}, serverState, {
+      state: 'countdown',
+      countdownMode: 'screenoff',
+      osScheduleState: 'none',
+      deadline: Date.now() + 30000,
+    })
+    dom.runIntervals()
+    await flushMicrotasks()
+
+    const banner = doc.querySelector('.dsh-aw-toast.danger')
+    assert.ok(banner.classList.contains('show'), 'countdown banner should be visible for screenoff')
+    assert.ok(banner.querySelector('.b').textContent.includes('秒后自动息屏'))
+    const bannerCancel = banner.querySelector('.dsh-aw-cancel-btn')
+    assert.strictEqual(bannerCancel.textContent, '取消息屏')
+    assert.ok(doc.querySelector('.dsh-aw-sr-only').textContent.includes('息屏'))
+
+    bannerCancel.dispatchEvent({ type: 'click' })
+    await flushMicrotasks()
+    assert.strictEqual(cancelCalled, 1)
+    assert.ok(!banner.classList.contains('show'), 'cancelling screenoff should hide countdown banner')
+    win.__dshAfterworkTeardown()
+  }
+
   testsCompleted = true
   console.log('all tests OK')
 }

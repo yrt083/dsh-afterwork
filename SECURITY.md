@@ -3,7 +3,8 @@
 `dsh-afterwork` executes Windows power commands (`shutdown.exe` for shutdown,
 restart, abort, and hibernate; and hidden `powershell.exe` invoking
 `System.Windows.Forms.Application.SetSuspendState(PowerState.Suspend)` for
-sleep and `user32.dll` `LockWorkStation()` for lock screen) on your own
+sleep, `LockWorkStation()` for lock screen, and `SendMessageTimeout()` with
+`SC_MONITORPOWER` to turn off the display) on your own
 machine — that is its entire purpose. Review before you trust:
 
 - The plugin is **Windows-only** and stays inert on other platforms.
@@ -17,7 +18,7 @@ machine — that is its entire purpose. Review before you trust:
   its public origin in `trustedOrigins` in `cordis.patch.yml`.
   Request body contracts are validated per route: `/config` requires a strict
   JSON patch object with allowlisted fields (`onlyOnSuccess`, `countdownSec`),
-  `/arm` accepts `{ "mode": "shutdown" | "restart" | "sleep" | "hibernate" | "lock" }`
+  `/arm` accepts `{ "mode": "shutdown" | "restart" | "sleep" | "hibernate" | "lock" | "screenoff" }`
   (plus a legacy zero-byte empty body defaulting to `shutdown`), and `/cancel`
   and `/disarm` do not consume request bodies.
 - On DSH `0.4.x`, all HTTP routes inherit `webServer`'s default `auth: "required"`
@@ -28,6 +29,6 @@ machine — that is its entire purpose. Review before you trust:
 ## Reporting a Vulnerability
 
 Open an issue in this repository, or contact the maintainers directly.
-Because this plugin can power off, restart, sleep, hibernate, or lock the
-machine, please describe the exact conditions that trigger the behavior you are
+Because this plugin can turn off the display or power off, restart, sleep, hibernate,
+or lock the machine, please describe the exact conditions that trigger the behavior you are
 reporting.

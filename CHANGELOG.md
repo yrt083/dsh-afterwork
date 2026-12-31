@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.3.0 (2026-12-31)
+
+- Added **Screen off** to turn off the display after tasks finish while Windows keeps running. You can cancel during the countdown.
+- Moved the countdown popup to the bottom-right corner and reduced the default countdown from 60 to 30 seconds.
+- **Only on success** now defaults to off. By default, the selected action runs even if a task failed. Explicit settings for both the toggle and countdown still take precedence.
+
 ## v0.2.0 (2026-12-31)
 
 - **Post-task Sleep & reliable Lock screen (Windows)**:
