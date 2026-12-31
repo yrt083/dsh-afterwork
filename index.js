@@ -1,6 +1,6 @@
 /**
  * dsh-afterwork — Automated Windows power actions after DeepSeek Harness tasks complete
- * 下班助手：任务完成后自动关机 / 重启 / 休眠 / 锁屏（DeepSeek Harness 0.4.x 桌面版与 Web 版插件）
+ * 下班助手：任务完成后自动关机 / 重启 / 睡眠 / 休眠 / 锁屏（DeepSeek Harness 0.4.x 桌面版与 Web 版插件）
  *
  * Compatibility:
  *   - UI injection: subscribes to `webserver/index-inject` (DSH 0.4.x Desktop `dsh-app://app`
@@ -19,14 +19,37 @@ const path = require('node:path')
 
 const BASE = '/api/dsh-afterwork'
 const UI_SCRIPT_SRC = BASE + '/ui.js'
-const ARMABLE_MODES = new Set(['shutdown', 'restart', 'hibernate', 'lock'])
-const VALID_MODES = new Set(['off', 'shutdown', 'restart', 'hibernate', 'lock'])
+const ABORT_RESOLVE = Symbol('abort_resolve')
+const ARMABLE_MODES = new Set(['shutdown', 'restart', 'sleep', 'hibernate', 'lock'])
+const VALID_MODES = new Set(['off', 'shutdown', 'restart', 'sleep', 'hibernate', 'lock'])
 const MODE_LABELS = {
   off: '未开启',
   shutdown: '关机',
   restart: '重启',
+  sleep: '睡眠',
   hibernate: '休眠',
   lock: '锁屏',
+}
+// Use .NET Application.SetSuspendState(PowerState.Suspend) instead of `rundll32 powrprof.dll,SetSuspendState`:
+// rundll32 passes an HWND as the first argument (bHibernate), which triggers hibernation when hibernation is enabled.
+const SLEEP_PS_COMMAND = [
+  "$ErrorActionPreference = 'Stop'",
+  'Add-Type -AssemblyName System.Windows.Forms',
+  "if (-not [System.Windows.Forms.Application]::SetSuspendState([System.Windows.Forms.PowerState]::Suspend, $false, $false)) { [Console]::Error.WriteLine('SetSuspendState returned false'); exit 1 }",
+].join('; ')
+const LOCAL_POWER_COMMANDS = {
+  sleep: {
+    cmd: 'powershell',
+    args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', SLEEP_PS_COMMAND],
+  },
+  hibernate: {
+    cmd: 'shutdown',
+    args: ['/h'],
+  },
+  lock: {
+    cmd: 'rundll32',
+    args: ['user32.dll,LockWorkStation'],
+  },
 }
 
 function dshHome() {
@@ -152,6 +175,10 @@ function disposeList(list) {
 
 function applyPlugin(ctx, rawConfig, runtimeOpts) {
   const platform = (runtimeOpts && runtimeOpts.platform) || process.platform
+  const disposeLocalWaitMs = clampInt(runtimeOpts && runtimeOpts.disposeLocalWaitMs, 3000, 0, 30000)
+  const localWatchdogTicks = clampInt(runtimeOpts && runtimeOpts.localWatchdogTicks, 60, 1, 600)
+  const localWatchdogIntervalMs = clampInt(runtimeOpts && runtimeOpts.localWatchdogIntervalMs, 1000, 10, 60000)
+  const localKillConfirmMs = clampInt(runtimeOpts && runtimeOpts.localKillConfirmMs, 5000, 10, 60000)
   const cfg = normalizeConfig(rawConfig)
 
   if (platform !== 'win32') {
@@ -263,11 +290,12 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
   // ---------- state ----------
   const initialSnap = readAgents()
   let disposed = false
-  let mode = 'off'                  // 'off' | 'shutdown' | 'restart' | 'hibernate' | 'lock'
+  let mode = 'off'                  // 'off' | 'shutdown' | 'restart' | 'sleep' | 'hibernate' | 'lock'
   let state = 'idle'                // 'idle' | 'countdown' | 'fired'
   let countdownMode = null          // mode currently counting down / fired
   let osScheduleState = 'none'      // 'none' | 'pending' | 'scheduled'
-  let localExecState = 'none'       // 'none' | 'dispatched' (irreversible hibernate/lock spawned)
+  let osScheduleExecutable = null   // exact argv[0] that succeeded for the active OS schedule
+  let localExecState = 'none'       // 'none' | 'dispatched' (irreversible sleep/hibernate/lock spawned)
   let countdownToken = 0            // incremented on every countdown start/cancel to invalidate stale ops
   let modeSeq = 0                   // latest explicit mode-change / disarm intent sequence
   let batchActive = initialSnap.ok && countActive(initialSnap.list) > 0
@@ -278,12 +306,22 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
   let deadline = 0
   let actionTimer = null
   let firedTimer = null
+  let localWatchdogTimer = null
+  let activeLocalHandle = null
+  let activeLocalTermPromise = null
   let lastSkip = null               // { at, reason }
   let lastError = null              // { at, op, message }
   let commandChain = Promise.resolve()
 
   const coreDisposers = []          // event listeners, index injection, non-recovery routes
   const recoveryRouteDisposers = [] // /state and /cancel kept alive if disposal abort fails
+  const pendingResolveAborters = new Set()
+
+  function abortPendingResolves() {
+    for (const fn of [...pendingResolveAborters]) {
+      try { fn() } catch { /* ignore */ }
+    }
+  }
 
   function clearTimer(ref) {
     if (ref === null) return
@@ -307,15 +345,173 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
     return next
   }
 
+  function invokeTerminateOnce(handle) {
+    if (!handle || typeof handle !== 'object') {
+      return Promise.resolve({ attempted: false, ok: false, error: 'no terminate method' })
+    }
+    if (activeLocalHandle === handle && activeLocalTermPromise) {
+      return activeLocalTermPromise
+    }
+    const p = (async () => {
+      const methods = ['kill', 'abort', 'terminate']
+      let attempted = false
+      let lastErr = ''
+      for (const name of methods) {
+        if (typeof handle[name] !== 'function') continue
+        attempted = true
+        try {
+          const ret = await Promise.resolve(handle[name]())
+          if (ret === false) {
+            lastErr = `${name}() returned false`
+            continue
+          }
+          return { attempted: true, ok: true, method: name }
+        } catch (err) {
+          lastErr = `${name}() failed: ${err && err.message ? err.message : String(err)}`
+        }
+      }
+      return { attempted, ok: false, error: lastErr || 'no terminate method' }
+    })()
+    p.catch(() => {})
+    if (activeLocalHandle === handle) {
+      activeLocalTermPromise = p
+    }
+    return p
+  }
+
+  async function tryTerminateHandle(handle, timeoutMs) {
+    const termPromise = invokeTerminateOnce(handle)
+    const donePromise = handle && handle.done && typeof handle.done.then === 'function'
+      ? handle.done.then(
+        () => ({ attempted: true, ok: true, exited: true }),
+        () => ({ attempted: true, ok: true, exited: true })
+      )
+      : null
+    let timer = null
+    const racers = [
+      termPromise,
+      new Promise((resolve) => {
+        timer = scheduleTimeout(() => {
+          timer = null
+          resolve({ attempted: true, ok: false, timedOut: true, error: 'terminate timed out' })
+        }, timeoutMs)
+      }),
+    ]
+    if (donePromise) racers.push(donePromise)
+    try {
+      return await Promise.race(racers)
+    } finally {
+      clearTimer(timer)
+    }
+  }
+
+  function clearLocalWatchdog() {
+    clearTimer(localWatchdogTimer)
+    localWatchdogTimer = null
+  }
+
+  function startLocalWatchdog(handle, label) {
+    clearLocalWatchdog()
+    let awakeTicks = 0
+    const tick = () => {
+      localWatchdogTimer = null
+      if (disposed || activeLocalHandle !== handle) return
+      awakeTicks += 1
+      if (awakeTicks < localWatchdogTicks) {
+        localWatchdogTimer = scheduleTimeout(tick, localWatchdogIntervalMs)
+        return
+      }
+      void tryTerminateHandle(handle, localKillConfirmMs).then((term) => {
+        if (disposed || activeLocalHandle !== handle || term.exited) return
+        if (!term.ok) {
+          setLastError('execute', `${label}进程长时间未退出，终止进程失败（${term.error}）；等待系统返回或请手动检查`)
+          return
+        }
+        log(`${label}进程连续 ${awakeTicks} 个活跃周期未退出，已尝试通过 ${term.method}() 终止进程`)
+        localWatchdogTimer = scheduleTimeout(() => {
+          localWatchdogTimer = null
+          if (disposed || activeLocalHandle !== handle) return
+          setLastError('execute', `${label}进程终止后仍未退出，等待系统返回或请手动检查`)
+        }, localKillConfirmMs)
+      }, () => { /* guarded inside tryTerminateHandle */ })
+    }
+    localWatchdogTimer = scheduleTimeout(tick, localWatchdogIntervalMs)
+  }
+
+  function checkReadyBeforeSpawn(token) {
+    if (disposed || token !== countdownToken) return { ok: false, reason: 'stale' }
+    if (cfg.onlyOnSuccess && errored.size > 0) return { ok: false, reason: 'batch_errored' }
+    const snap = readAgents()
+    if (!snap.ok) return { ok: false, reason: 'agents_unavailable' }
+    if (countActive(snap.list) > 0) return { ok: false, reason: 'active_tasks' }
+    return { ok: true }
+  }
+
+  function handlePreSpawnBlock(reason, token, label, isOsSchedule) {
+    if (disposed || token !== countdownToken) return
+    if (reason === 'active_tasks') {
+      log(`${isOsSchedule ? '计划系统' : '执行'}${label}前检测到活跃或排队任务，已自动取消本次倒计时（模式保持开启）`)
+      batchActive = true
+      pendingCompletionCheck = false
+      resetCountdownState()
+    } else if (reason === 'agents_unavailable') {
+      log(`${isOsSchedule ? '计划系统' : '执行'}${label}前枚举会话失败，已中止本次倒计时（模式保持开启）`)
+      batchActive = false
+      pendingCompletionCheck = false
+      resetCountdownState()
+    } else if (reason === 'batch_errored') {
+      lastSkip = {
+        at: Date.now(),
+        reason: `本批次有 ${errored.size} 个会话出错，已跳过自动${label}（模式保持开启）`,
+      }
+      log(lastSkip.reason)
+      batchActive = false
+      pendingCompletionCheck = false
+      resetCountdownState()
+    }
+  }
+
   async function runCommand(command, args, opts) {
     const shouldAbortBeforeSpawn = opts && opts.shouldAbortBeforeSpawn
     const onBeforeSpawn = opts && opts.onBeforeSpawn
+    const onSpawned = opts && opts.onSpawned
+    const onSettled = opts && opts.onSettled
+    const fixedExecutable = opts && typeof opts.fixedExecutable === 'string' && opts.fixedExecutable.length > 0
+      ? opts.fixedExecutable
+      : null
 
-    let argv = [command, ...args]
-    try {
-      const exe = await subprocess.resolveExecutable(command)
-      if (typeof exe === 'string' && exe.length > 0) argv = [exe, ...args]
-    } catch { /* fall back to bare command name on PATH */ }
+    if (shouldAbortBeforeSpawn && shouldAbortBeforeSpawn()) {
+      return { ok: false, skipped: true }
+    }
+
+    let argv = [fixedExecutable || command, ...args]
+    if (!fixedExecutable) {
+      try {
+        const resolvePromise = Promise.resolve().then(() => subprocess.resolveExecutable(command))
+        resolvePromise.catch(() => {})
+        let exe
+        if (shouldAbortBeforeSpawn) {
+          let aborter = null
+          const aborted = new Promise((resolve) => {
+            aborter = () => resolve(ABORT_RESOLVE)
+            pendingResolveAborters.add(aborter)
+          })
+          try {
+            exe = await Promise.race([resolvePromise, aborted])
+          } finally {
+            pendingResolveAborters.delete(aborter)
+          }
+          if (exe === ABORT_RESOLVE) {
+            return { ok: false, skipped: true }
+          }
+        } else {
+          exe = await resolvePromise
+        }
+        if (typeof exe === 'string' && exe.length > 0) {
+          argv = [exe, ...args]
+        }
+      } catch { /* fall back to bare command name on PATH */ }
+    }
 
     if (shouldAbortBeforeSpawn && shouldAbortBeforeSpawn()) {
       return { ok: false, skipped: true }
@@ -329,14 +525,19 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
         stdio: { stdin: 'ignore', stdout: { maxBytes: 4096 }, stderr: { maxBytes: 4096 } },
         graceMs: 15000,
       })
-      const outcome = await handle.done
-      log(`${command} 进程退出:`, JSON.stringify(outcome))
-      if (isOutcomeOk(outcome)) return { ok: true, outcome }
-      return { ok: false, outcome, error: formatOutcomeError(command, outcome) }
+      if (onSpawned) onSpawned(handle)
+      try {
+        const outcome = await handle.done
+        log(`${command} 进程退出:`, JSON.stringify(outcome))
+        if (isOutcomeOk(outcome)) return { ok: true, outcome, executable: argv[0] }
+        return { ok: false, outcome, executable: argv[0], error: formatOutcomeError(command, outcome) }
+      } finally {
+        if (onSettled) onSettled(handle)
+      }
     } catch (err) {
       const msg = formatOutcomeError(command, null, err)
       log(msg)
-      return { ok: false, error: msg }
+      return { ok: false, executable: argv[0], error: msg }
     }
   }
 
@@ -377,26 +578,41 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
       const totalSec = cfg.countdownSec + cfg.marginSec
 
       void enqueueCommand(async () => {
+        let blockReason = null
         const res = await runCommand('shutdown', [flag, '/t', String(totalSec)], {
-          shouldAbortBeforeSpawn: () => disposed || token !== countdownToken,
+          shouldAbortBeforeSpawn: () => {
+            const check = checkReadyBeforeSpawn(token)
+            if (!check.ok) {
+              blockReason = check.reason
+              return true
+            }
+            return false
+          },
         })
 
         if (res.skipped) {
-          if (osScheduleState === 'pending') osScheduleState = 'none'
+          if (osScheduleState === 'pending') {
+            osScheduleState = 'none'
+            osScheduleExecutable = null
+          }
+          handlePreSpawnBlock(blockReason, token, label, true)
           return
         }
 
         if (!res.ok) {
           osScheduleState = 'none'
+          osScheduleExecutable = null
           setLastError('schedule', `计划系统${label}失败：${res.error || '未知错误'}`)
           if (token === countdownToken) {
             resetCountdownState()
+            syncBatchAfterDisarm()
           }
           return
         }
 
-        // Windows accepted the scheduled shutdown/restart.
+        // Windows accepted the scheduled shutdown/restart; record the exact executable that succeeded.
         osScheduleState = 'scheduled'
+        osScheduleExecutable = res.executable || 'shutdown'
 
         // If cancelled or disposed while `shutdown /s /t` was in flight, the queued cancel op runs next.
         if (disposed || token !== countdownToken) {
@@ -413,42 +629,83 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
       return
     }
 
-    // Hibernate and lock execute only when the countdown reaches 0 (100% cancellable until spawn).
+    // Sleep, hibernate, and lock execute only when the countdown reaches 0 (100% cancellable until spawn).
     osScheduleState = 'none'
     localExecState = 'none'
     actionTimer = scheduleTimeout(() => {
       actionTimer = null
       if (disposed || token !== countdownToken) return
       void enqueueCommand(async () => {
-        if (disposed || token !== countdownToken) return
+        const preCheck = checkReadyBeforeSpawn(token)
+        if (!preCheck.ok) {
+          handlePreSpawnBlock(preCheck.reason, token, label, false)
+          return
+        }
         log(`倒计时结束，准备执行：${label}`)
-        const cmd = targetMode === 'hibernate' ? 'shutdown' : 'rundll32'
-        const args = targetMode === 'hibernate' ? ['/h'] : ['user32.dll,LockWorkStation']
-        const res = await runCommand(cmd, args, {
-          shouldAbortBeforeSpawn: () => disposed || token !== countdownToken,
+        const spec = LOCAL_POWER_COMMANDS[targetMode]
+        if (!spec) {
+          setLastError('execute', `未知电源操作模式：${targetMode}`)
+          if (token === countdownToken) {
+            resetCountdownState()
+            syncBatchAfterDisarm()
+          }
+          return
+        }
+        let blockReason = null
+        const res = await runCommand(spec.cmd, spec.args, {
+          shouldAbortBeforeSpawn: () => {
+            const check = checkReadyBeforeSpawn(token)
+            if (!check.ok) {
+              blockReason = check.reason
+              return true
+            }
+            return false
+          },
           onBeforeSpawn: () => {
             localExecState = 'dispatched'
             state = 'fired'
           },
+          onSpawned: (handle) => {
+            activeLocalHandle = handle
+            activeLocalTermPromise = null
+            startLocalWatchdog(handle, label)
+          },
+          onSettled: (handle) => {
+            clearLocalWatchdog()
+            if (activeLocalHandle === handle) {
+              activeLocalHandle = null
+              activeLocalTermPromise = null
+            }
+          },
         })
 
-        if (res.skipped) return
+        if (res.skipped) {
+          handlePreSpawnBlock(blockReason, token, label, false)
+          return
+        }
+
+        if (disposed) {
+          localExecState = 'none'
+          return
+        }
 
         if (!res.ok) {
           localExecState = 'none'
           setLastError('execute', `执行${label}失败：${res.error || '未知错误'}`)
           if (token === countdownToken) {
             resetCountdownState()
+            syncBatchAfterDisarm()
           }
           return
         }
 
-        // Reset cleanly after firing so waking from hibernate / unlocking screen starts fresh.
+        // Reset cleanly ~5s after the command exits so waking from sleep/hibernate or locking starts fresh.
         firedTimer = scheduleTimeout(() => {
           localExecState = 'none'
           if (disposed || token !== countdownToken) return
           mode = 'off'
           resetCountdownState()
+          syncBatchAfterDisarm()
         }, 5000)
       })
     }, cfg.countdownSec * 1000)
@@ -491,7 +748,7 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
   function syncBatchAfterDisarm() {
     pendingCompletionCheck = false
     const snap = readAgents()
-    if (snap.ok && countActive(snap.list) === 0) {
+    if (!snap.ok || countActive(snap.list) === 0) {
       batchActive = false
     }
   }
@@ -517,7 +774,7 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
    * any in-flight scheduling command so `/a` can never race ahead of `/s /t` or `/r /t`.
    * Concurrent cancellation requests for the same countdown coalesce into one operation,
    * and any manual disarm intent synchronously takes priority over automatic re-triggering.
-   * Rejects cancellation with status 409 if an irreversible local action (hibernate/lock)
+   * Rejects cancellation with status 409 if an irreversible local action (sleep/hibernate/lock)
    * has already been spawned.
    * @param {{ disarm?: boolean }} opts
    * @returns {Promise<{ ok: boolean, status?: number, error?: string }>}
@@ -561,6 +818,7 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
     // Invalidate any not-yet-spawned scheduling op or local countdown timer immediately.
     const cancelGeneration = ++countdownToken
     clearTimers()
+    abortPendingResolves()
 
     const op = {
       disarm: shouldDisarm,
@@ -606,10 +864,15 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
       if (osScheduleState !== 'scheduled') {
         // The pending scheduling command was skipped before spawn or failed — no OS shutdown exists.
         osScheduleState = 'none'
+        osScheduleExecutable = null
         return finalizeSuccess(false, true)
       }
 
-      const res = await runCommand('shutdown', ['/a'])
+      // Reuse the exact executable that succeeded when scheduling `/s` or `/r` (including bare fallback)
+      // so cancellation never stalls on resolver timeouts or stale historical paths.
+      const res = await runCommand('shutdown', ['/a'], {
+        fixedExecutable: osScheduleExecutable || 'shutdown',
+      })
       if (!res.ok) {
         // Keep countdown/fired state and cancel control visible so the user can retry!
         osScheduleState = 'scheduled'
@@ -624,6 +887,7 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
       }
 
       osScheduleState = 'none'
+      osScheduleExecutable = null
       lastError = null
       return finalizeSuccess(true, false)
     })
@@ -676,8 +940,12 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
           syncBatchAfterDisarm()
         } else {
           const snap = readAgents()
-          if (snap.ok && countActive(snap.list) > 0) {
-            batchActive = true
+          if (snap.ok) {
+            if (countActive(snap.list) > 0) {
+              batchActive = true
+            } else if (!pendingCompletionCheck) {
+              batchActive = false
+            }
           }
         }
         log(mode === 'off'
@@ -757,6 +1025,23 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
     if (!agent || !isRoot(agent)) return
     errored.add(String(agent.id))
     log('root 会话出错:', String(agent.id))
+    if (cfg.onlyOnSuccess && (state === 'countdown' || osScheduleState === 'pending' || osScheduleState === 'scheduled')) {
+      const targetMode = countdownMode || mode
+      const label = MODE_LABELS[targetMode] || targetMode
+      log(`倒计时期间有 root 会话出错（共 ${errored.size} 个），正在取消自动${label}（模式保持开启）`)
+      const cancelPromise = cancelCountdown({ disarm: false })
+      const expectedToken = countdownToken
+      const expectedModeSeq = modeSeq
+      void cancelPromise.then((result) => {
+        if (disposed || !result || !result.ok) return
+        if (countdownToken !== expectedToken || modeSeq !== expectedModeSeq || batchActive || mode === 'off') return
+        lastSkip = {
+          at: Date.now(),
+          reason: `倒计时期间有 root 会话出错（共 ${errored.size} 个），已跳过自动${label}（模式保持开启）`,
+        }
+        log(lastSkip.reason)
+      }, () => { /* cancelCountdown never rejects */ })
+    }
   }))
 
   // ---------- HTTP routes & UI injection ----------
@@ -847,7 +1132,7 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
         } else {
           const keys = Object.keys(parsed.value)
           if (keys.length !== 1 || keys[0] !== 'mode' || typeof parsed.value.mode !== 'string') {
-            return json(res, 400, { error: 'body must be { "mode": "shutdown" | "restart" | "hibernate" | "lock" }' })
+            return json(res, 400, { error: 'body must be { "mode": "shutdown" | "restart" | "sleep" | "hibernate" | "lock" }' })
           }
           requested = parsed.value.mode
         }
@@ -939,6 +1224,8 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
   return async () => {
     disposed = true
     pendingCompletionCheck = false
+    clearLocalWatchdog()
+    abortPendingResolves()
     // Immediately stop listening to agent events, index injection, and non-recovery routes.
     disposeList(coreDisposers)
 
@@ -950,6 +1237,29 @@ function applyPlugin(ctx, rawConfig, runtimeOpts) {
         throw new Error(`dsh-afterwork dispose failed: ${result.error}`)
       }
       await commandChain
+    } else if (localExecState === 'dispatched' && activeLocalHandle !== null) {
+      let settled = false
+      const waitDone = commandChain.then(() => { settled = true })
+      let waitTimer = null
+      await Promise.race([
+        waitDone,
+        new Promise((resolve) => {
+          waitTimer = scheduleTimeout(resolve, disposeLocalWaitMs)
+        }),
+      ])
+      clearTimer(waitTimer)
+      if (!settled) {
+        const term = await tryTerminateHandle(activeLocalHandle, disposeLocalWaitMs)
+        log(term.ok
+          ? (term.exited
+            ? '插件卸载时本地电源命令已退出，继续卸载'
+            : `插件卸载时本地电源命令仍在运行，已尝试通过 ${term.method}() 终止进程并继续卸载`)
+          : `插件卸载时本地电源命令仍在运行且终止失败（${term.error}），已停止等待并继续卸载`)
+      }
+      activeLocalHandle = null
+      activeLocalTermPromise = null
+      localExecState = 'none'
+      resetCountdownState()
     } else {
       await commandChain
       localExecState = 'none'

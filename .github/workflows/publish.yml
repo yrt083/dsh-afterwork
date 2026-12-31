@@ -50,14 +50,37 @@ jobs:
         id: check-npm
         shell: bash
         run: |
-          PKG_NAME=$(node -p "require('./package.json').name")
-          PKG_VERSION=$(node -p "require('./package.json').version")
-          if npm view "${PKG_NAME}@${PKG_VERSION}" version --registry=https://registry.npmjs.org/ >/dev/null 2>&1; then
-            echo "already_published=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::${PKG_NAME}@${PKG_VERSION} is already published on npm; skipping."
-          else
-            echo "already_published=false" >> "$GITHUB_OUTPUT"
-          fi
+          node - <<'EOF'
+          const fs = require('node:fs')
+          const pkg = require('./package.json')
+          const url = `https://registry.npmjs.org/${encodeURIComponent(pkg.name)}/${encodeURIComponent(pkg.version)}`
+
+          ;(async () => {
+            const res = await fetch(url, {
+              headers: { accept: 'application/json' },
+              signal: AbortSignal.timeout(15000),
+            })
+            if (res.status === 200) {
+              const data = await res.json()
+              if (data && data.version === pkg.version) {
+                fs.appendFileSync(process.env.GITHUB_OUTPUT, 'already_published=true\n')
+                console.log(`::notice::${pkg.name}@${pkg.version} is already published on npm; skipping.`)
+                return
+              }
+              throw new Error(`Unexpected 200 payload from npm registry: version=${data && data.version}`)
+            }
+            if (res.status === 404) {
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, 'already_published=false\n')
+              console.log(`${pkg.name}@${pkg.version} is not yet published on npm (HTTP 404).`)
+              return
+            }
+            const body = (await res.text().catch(() => '')).slice(0, 300)
+            throw new Error(`Failed to query npm registry (${res.status} ${res.statusText}): ${body}`)
+          })().catch((err) => {
+            console.error(`::error::Unable to verify npm publish status for ${pkg.name}@${pkg.version}: ${err.message}`)
+            process.exit(1)
+          })
+          EOF
 
       - name: Publish to npm
         if: steps.check-npm.outputs.already_published != 'true' || inputs.dry_run

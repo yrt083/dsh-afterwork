@@ -6,7 +6,7 @@ English | [中文](README.md)
 
 > Wrap up your tasks and clock out automatically — a zero-dependency Windows power-action plugin for DeepSeek Harness `0.4.x` Desktop & Web.
 
-Running long tasks (migrations, code generation, test suites, overnight jobs)? Open the **Afterwork (下班助手)** dropdown directly above **More / 更多** in the left sidebar, pick your post-task power action, and let Windows shut down, restart, hibernate, or lock once all tasks finish — with a cancellable countdown.
+Running long tasks (migrations, code generation, test suites, overnight jobs)? Open the **Afterwork (下班助手)** dropdown directly above **More / 更多** in the left sidebar, pick your post-task power action, and let Windows shut down, restart, sleep, hibernate, or lock once all tasks finish — with a cancellable countdown.
 
 ## Features
 
@@ -14,8 +14,9 @@ Running long tasks (migrations, code generation, test suites, overnight jobs)? O
 - **Selectable post-task actions**:
   - **Shutdown** (`shutdown /s /t ...`)
   - **Restart** (`shutdown /r /t ...`)
-  - **Hibernate** (`shutdown /h` after a cancellable countdown)
-  - **Lock screen** (`rundll32 user32.dll,LockWorkStation` after a cancellable countdown)
+  - **Sleep** (`SetSuspendState(Suspend)` via PowerShell after a cancellable countdown; resets to off ~5 s after the command exits cleanly)
+  - **Hibernate** (`shutdown /h` after a cancellable countdown; resets to off ~5 s after the command exits cleanly)
+  - **Lock screen** (`rundll32 user32.dll,LockWorkStation` after a cancellable countdown; resets to off ~5 s after the command exits cleanly)
   - **Off** (disable)
 - **Live "Only on success" toggle** inside the dropdown: skips execution with a notice if any root session errored in the batch (errors stay preserved across mid-batch mode switches).
 - **Cancellable countdown & safety guards**:
@@ -57,12 +58,20 @@ dsh plugin --profile desktop add ./dsh-afterwork
 ### Update
 
 - **Installed from npm**: open DSH sidebar **Plugins** → select `dsh-afterwork` → check and update in the **Version** section.
-- **Previously installed from local path or GitHub**: uninstall the old copy first (`dsh plugin --profile desktop remove dsh-afterwork`), then reinstall `dsh-afterwork` from npm.
+- **Previously installed from local path or GitHub**: uninstall the old copy first (`dsh plugin --profile desktop remove dsh-afterwork`, or `dsh plugin --profile web remove dsh-afterwork` for Web), then reinstall `dsh-afterwork` from npm.
 
 ### Uninstall
 
+Desktop profile:
+
 ```sh
 dsh plugin --profile desktop remove dsh-afterwork
+```
+
+Web profile:
+
+```sh
+dsh plugin --profile web remove dsh-afterwork
 ```
 
 You can also disable or uninstall the plugin directly in DSH's **Plugins** panel.

@@ -11,9 +11,10 @@
 ## 功能亮点
 
 - **原生侧边栏入口 + 下拉菜单**：位于左侧栏工作区上方、「更多」正上方，自动适配展开/折叠窄轨以及浅色/深色/自定义主题
-- **四种完成动作可选**：
+- **五种完成动作可选**：
   - **完成后关机**（`shutdown /s /t ...`）
   - **完成后重启**（`shutdown /r /t ...`）
+  - **完成后睡眠**（倒计时结束后通过 `SetSuspendState(Suspend)` 进入低功耗睡眠）
   - **完成后休眠**（倒计时结束后 `shutdown /h`）
   - **完成后锁屏**（倒计时结束后 `rundll32 user32.dll,LockWorkStation`）
   - **关闭自动操作**
@@ -59,12 +60,20 @@ dsh plugin --profile desktop add ./dsh-afterwork
 ### 更新
 
 - **已通过 npm 安装**：打开 DSH 侧边栏「插件」→ 点击 `dsh-afterwork` → 在「版本」区块检查并一键更新到最新版本。
-- **此前通过本地路径或 GitHub 安装**：先在插件管理中卸载旧版（或执行 `dsh plugin --profile desktop remove dsh-afterwork`），再按方式一从 npm 重新安装即可启用内置版本更新。
+- **此前通过本地路径或 GitHub 安装**：先在插件管理中卸载旧版（或执行 `dsh plugin --profile desktop remove dsh-afterwork`，Web 版为 `dsh plugin --profile web remove dsh-afterwork`），再按方式一从 npm 重新安装即可启用内置版本更新。
 
 ### 卸载
 
+桌面版（`desktop` profile）：
+
 ```sh
 dsh plugin --profile desktop remove dsh-afterwork
+```
+
+Web 版（`web` profile）：
+
+```sh
+dsh plugin --profile web remove dsh-afterwork
 ```
 
 也可以直接在 DSH 侧边栏「插件」管理页中禁用或卸载本插件。
@@ -72,7 +81,7 @@ dsh plugin --profile desktop remove dsh-afterwork
 ## 使用方法
 
 1. 在左侧栏点击 **「下班助手」**（位于「自动化任务」下方、「更多」上方）展开下拉菜单
-2. 选择收尾方式：**完成后关机 / 完成后重启 / 完成后休眠 / 完成后锁屏**，并按需开启或关闭「仅全部成功时执行」
+2. 选择收尾方式：**完成后关机 / 完成后重启 / 完成后睡眠 / 完成后休眠 / 完成后锁屏**，并按需开启或关闭「仅全部成功时执行」
 3. 正常跑任务；侧边栏入口会显示当前已武装的模式与状态圆点
 4. 全部会话空闲（且无排队消息）→ 弹出倒计时通知；倒计时内点「取消」即可终止并关闭模式，不点则到点执行
 
@@ -96,7 +105,7 @@ dsh plugin --profile desktop remove dsh-afterwork
 | 成功判定 | 本批次无 root 会话 `agent/error`（仅 `onlyOnSuccess: true` 时），切换模式不丢失同批次错误 |
 | 倒计时 | `countdownSec` 秒，顶部通知卡片与菜单内实时显示，可随时取消 |
 | 关机 / 重启 | 倒计时开始时串行下发 `shutdown /s /t` 或 `/r /t`，取消时等待确认后执行 `shutdown /a` |
-| 休眠 / 锁屏 | 倒计时结束时执行 `shutdown /h` 或 `LockWorkStation`；下发前随时可取消，执行后自动重置为关闭 |
+| 睡眠 / 休眠 / 锁屏 | 倒计时结束时执行睡眠（`SetSuspendState(Suspend)`）、`shutdown /h` 或 `LockWorkStation`；下发前随时可取消，命令成功退出约 5 秒后自动重置为关闭（睡眠/休眠通常在唤醒返回后重置，锁屏在指令退出后重置） |
 | 取消方式 | 点击取消按钮（退出模式）/ 倒计时内有新任务开始（保持模式） |
 
 ## 运行日志

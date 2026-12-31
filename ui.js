@@ -24,6 +24,13 @@
       icon: 'restart',
     },
     {
+      id: 'sleep',
+      label: '完成后睡眠',
+      shortLabel: '睡眠',
+      desc: '全部任务完成后倒计时进入睡眠',
+      icon: 'sleep',
+    },
+    {
       id: 'hibernate',
       label: '完成后休眠',
       shortLabel: '休眠',
@@ -86,8 +93,28 @@
   var attachTimer = null
   var pollInterval = null
   var bodyObserver = null
+  var refBtnObserver = null
   var navResizeObserver = null
   var observedNav = null
+  var observedRefBtn = null
+
+  var TRANSIENT_NATIVE_CLASS_RE = /^(?:is-|has-)?(?:active|open|opened|expanded|selected|pressed|checked|current|focus|focused|hover|hovered|disabled)$|(?:^|[_-])(?:active|open|opened|expanded|selected|pressed|checked|focus|focused|hover|hovered|disabled)$/i
+
+  function isOsPowerMode(m) {
+    return m === 'shutdown' || m === 'restart'
+  }
+
+  function hasPendingOsSchedule(s) {
+    var activeMode = (s.state === 'countdown' || s.state === 'fired') && s.countdownMode ? s.countdownMode : s.mode
+    if (s.osScheduleState === 'scheduled' || s.osScheduleState === 'pending') return true
+    return (s.state === 'countdown' || s.state === 'fired') && isOsPowerMode(activeMode)
+  }
+
+  function shouldMirrorNativeClass(cls) {
+    if (!cls || cls.indexOf('dsh-aw-') === 0) return false
+    if (TRANSIENT_NATIVE_CLASS_RE.test(cls)) return false
+    return true
+  }
 
   var lastSkipShownAt = 0
   var lastErrorShownAt = 0
@@ -126,6 +153,9 @@
     } else if (kind === 'restart') {
       add('path', { d: 'M3 12a9 9 0 1 0 3-6.7L3 8' })
       add('path', { d: 'M3 3v5h5' })
+    } else if (kind === 'sleep') {
+      add('path', { d: 'M4 12h7l-7 8h7' })
+      add('path', { d: 'M14 4h6l-6 7h6' })
     } else if (kind === 'moon') {
       add('path', { d: 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z' })
     } else if (kind === 'lock') {
@@ -191,15 +221,14 @@
       '.dsh-aw-dot{width:7px;height:7px;border-radius:999px;display:none;flex:none;margin-left:auto;}',
       '.dsh-aw-dot.on{display:inline-block;background:var(--dsw-alias-state-warn-primary,#eab308);box-shadow:0 0 0 2px rgba(234,179,8,.22);}',
       '.dsh-aw-dot.countdown{display:inline-block;background:var(--dsw-alias-state-error-primary,#ef4444);box-shadow:0 0 0 2px rgba(239,68,68,.25);}',
-      ':where(.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-trigger){width:36px;height:36px;min-height:36px;padding:0;border-inline:0;background-clip:border-box;justify-content:center;margin:0;}',
-      '.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-trigger{position:relative;}',
+      '.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-trigger{position:relative;width:36px;height:36px;min-height:36px;padding:0;border-inline:0;background-clip:border-box;justify-content:center;margin:0 auto;}',
       '.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-title,.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-dot{display:none;}',
       '.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-trigger.dsh-aw-armed::after,',
       '.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-trigger.dsh-aw-countdown::after{',
       'content:"";position:absolute;right:6px;top:6px;width:6px;height:6px;border-radius:999px;background:var(--dsw-alias-state-warn-primary,#eab308);}',
       '.dsh-aw-entry.dsh-aw-collapsed .dsh-aw-trigger.dsh-aw-countdown::after{background:var(--dsw-alias-state-error-primary,#ef4444);}',
 
-      '.dsh-aw-menu{position:fixed;z-index:2147483200;display:none;box-sizing:border-box;width:288px;max-width:calc(100vw - 24px);',
+      '.dsh-aw-menu{position:fixed;z-index:2147483200;display:none;box-sizing:border-box;width:288px;max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);overflow-y:auto;overscroll-behavior:contain;',
       'padding:4px;border:0;border-radius:var(--dsw-radius-lg,12px);',
       'background:var(--dsw-menu-surface-fill,var(--dsw-alias-bg-layer-2,rgba(24,24,28,.96)));',
       'backdrop-filter:var(--dsw-menu-backdrop-filter,blur(12px));-webkit-backdrop-filter:var(--dsw-menu-backdrop-filter,blur(12px));',
@@ -212,8 +241,9 @@
       'color:var(--dsw-alias-label-tertiary,rgba(160,160,175,.85));}',
       '.dsh-aw-item{display:flex;align-items:center;gap:8px;width:100%;min-height:34px;padding:6px 8px;margin:0;border:0;',
       'border-radius:var(--dsw-radius-md,8px);background:transparent;color:var(--dsw-alias-label-primary,inherit);font:inherit;font-size:13px;line-height:20px;text-align:left;cursor:pointer;}',
-      '.dsh-aw-item:hover,.dsh-aw-item:focus-visible{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14));outline:none;}',
+      '.dsh-aw-item:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14));}',
       '.dsh-aw-item.active{background:var(--dsw-alias-interactive-bg-active,rgba(128,128,128,.18));}',
+      '.dsh-aw-item:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#4d88ff));outline-offset:-2px;}',
       '.dsh-aw-item-icon{flex:none;display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;',
       'color:var(--dsw-alias-menu-icon,currentColor);}',
       '.dsh-aw-item.active .dsh-aw-item-icon{color:var(--dsw-alias-state-warn-primary,#eab308);}',
@@ -228,7 +258,8 @@
       '.dsh-aw-sep{height:0.5px;margin:3px 6px;background:var(--dsw-alias-border-l2,rgba(128,128,128,.18));}',
       '.dsh-aw-toggle{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;min-height:34px;padding:6px 8px;border:0;',
       'border-radius:var(--dsw-radius-md,8px);background:transparent;color:var(--dsw-alias-label-primary,inherit);font:inherit;font-size:13px;line-height:20px;text-align:left;cursor:pointer;}',
-      '.dsh-aw-toggle:hover,.dsh-aw-toggle:focus-visible{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14));outline:none;}',
+      '.dsh-aw-toggle:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.14));}',
+      '.dsh-aw-toggle:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#4d88ff));outline-offset:-2px;}',
       '.dsh-aw-switch{position:relative;flex:none;width:30px;height:17px;border-radius:999px;',
       'background:var(--dsw-alias-border-l3,rgba(128,128,128,.35));transition:background-color .16s ease;}',
       '.dsh-aw-switch::after{content:"";position:absolute;left:2px;top:2px;width:13px;height:13px;border-radius:999px;',
@@ -279,15 +310,27 @@
       }
       if (!res.ok || (res.data && res.data.ok === false)) {
         var detail = (res.data && res.data.error) || res.networkError || ('HTTP ' + res.status)
-        cancelFailureText = res.status === 409
-          ? detail
-          : ('取消失败：' + detail + '（请重试或在终端执行 shutdown /a）')
+        if (res.status === 409) {
+          cancelFailureText = detail
+        } else if (hasPendingOsSchedule(currentState)) {
+          cancelFailureText = '取消失败：' + detail + '（请重试或在终端执行 shutdown /a）'
+        } else {
+          cancelFailureText = '取消失败：' + detail + '（请重试取消；若插件仍在运行，倒计时结束后可能继续执行）'
+        }
         renderState()
       } else {
         cancelFailureText = ''
         renderState()
       }
     })
+  }
+
+  function focusMenuItem(el) {
+    if (!el || typeof el.focus !== 'function') return
+    el.focus()
+    if (typeof el.scrollIntoView === 'function') {
+      try { el.scrollIntoView({ block: 'nearest' }) } catch (e) { /* ignore */ }
+    }
   }
 
   function getFocusableMenuItems() {
@@ -307,13 +350,13 @@
   function focusInitialMenuItem() {
     if (!menuEl) return
     var active = menuEl.querySelector('.dsh-aw-item.active')
-    if (active && typeof active.focus === 'function') {
-      active.focus()
+    if (active) {
+      focusMenuItem(active)
       return
     }
     var items = getFocusableMenuItems()
-    if (items.length > 0 && typeof items[0].focus === 'function') {
-      items[0].focus()
+    if (items.length > 0) {
+      focusMenuItem(items[0])
     }
   }
 
@@ -373,8 +416,8 @@
   }
 
   function onWindowResize() {
-    if (menuOpen) positionMenu()
     syncEntryGeometry()
+    if (menuOpen) positionMenu()
   }
 
   function onWindowScroll() {
@@ -478,16 +521,16 @@
       var idx = items.indexOf(document.activeElement)
       if (ev.key === 'ArrowDown') {
         ev.preventDefault()
-        items[(idx + 1 + items.length) % items.length].focus()
+        focusMenuItem(items[(idx + 1 + items.length) % items.length])
       } else if (ev.key === 'ArrowUp') {
         ev.preventDefault()
-        items[(idx <= 0 ? items.length - 1 : idx - 1)].focus()
+        focusMenuItem(items[(idx <= 0 ? items.length - 1 : idx - 1)])
       } else if (ev.key === 'Home') {
         ev.preventDefault()
-        items[0].focus()
+        focusMenuItem(items[0])
       } else if (ev.key === 'End') {
         ev.preventDefault()
-        items[items.length - 1].focus()
+        focusMenuItem(items[items.length - 1])
       } else if (ev.key === 'Tab') {
         setMenuOpen(false, { restoreFocus: false })
       }
@@ -526,14 +569,16 @@
   function positionMenu() {
     if (!menuEl || !triggerBtn || !menuOpen) return
     var rect = triggerBtn.getBoundingClientRect()
-    var mw = menuEl.offsetWidth || 288
-    var mh = menuEl.offsetHeight || 280
     var vw = window.innerWidth
     var vh = window.innerHeight
+    var maxH = Math.max(0, vh - 24)
+    menuEl.style.maxHeight = Math.round(maxH) + 'px'
+    var mw = Math.min(menuEl.offsetWidth || 288, Math.max(0, vw - 24))
+    var mh = Math.min(menuEl.offsetHeight || 360, maxH)
     var left, top
 
     if (isCollapsed) {
-      left = Math.min(rect.right + 4, vw - mw - 12)
+      left = Math.max(12, Math.min(rect.right + 4, vw - mw - 12))
       top = Math.min(Math.max(12, rect.top), Math.max(12, vh - mh - 12))
     } else {
       left = Math.max(12, Math.min(rect.left, vw - mw - 12))
@@ -541,7 +586,7 @@
       if (below + mh <= vh - 12) {
         top = below
       } else {
-        top = Math.max(12, rect.top - mh - 4)
+        top = Math.max(12, Math.min(rect.top - mh - 4, vh - mh - 12))
       }
     }
 
@@ -641,6 +686,23 @@
     triggerBtn.style.lineHeight = ''
   }
 
+  function observeRefButton(sampleBtn) {
+    if (sampleBtn === observedRefBtn) return
+    if (refBtnObserver) {
+      try { refBtnObserver.disconnect() } catch (e) { /* ignore */ }
+      refBtnObserver = null
+    }
+    observedRefBtn = sampleBtn || null
+    if (!observedRefBtn || typeof MutationObserver !== 'function') return
+    try {
+      refBtnObserver = new MutationObserver(function () {
+        if (tornDown) return
+        syncEntryGeometry(observedRefBtn)
+      })
+      refBtnObserver.observe(observedRefBtn, { attributes: true, attributeFilter: ['class'] })
+    } catch (e) { /* ignore */ }
+  }
+
   function syncNativeButtonClasses(sampleBtn) {
     if (!triggerBtn) return false
     var next = []
@@ -648,7 +710,7 @@
       var parts = sampleBtn.className.split(/\s+/)
       for (var i = 0; i < parts.length; i++) {
         var cls = parts[i]
-        if (cls && cls.indexOf('dsh-aw-') !== 0 && next.indexOf(cls) === -1) {
+        if (shouldMirrorNativeClass(cls) && next.indexOf(cls) === -1) {
           next.push(cls)
         }
       }
@@ -671,6 +733,7 @@
     if (!nav) return
 
     var sampleBtn = refBtn || nav.querySelector('button[aria-haspopup="menu"]:not(.dsh-aw-trigger)') || nav.querySelector('button:not(.dsh-aw-trigger)')
+    observeRefButton(sampleBtn)
     var navWidth = nav.getBoundingClientRect ? nav.getBoundingClientRect().width : 0
     var collapsed = navWidth > 0 && navWidth < 100
 
@@ -787,10 +850,17 @@
       }
     }
 
-    var hasPendingOsRisk = s.state === 'countdown' || s.osScheduleState === 'scheduled'
-    var activeErrorText = cancelFailureText || (pollFailureCount >= 2 && hasPendingOsRisk
-      ? '与宿主连接中断，系统可能仍计划执行电源操作；请重试取消或在终端执行 shutdown /a'
-      : '')
+    var hasPendingOsRisk = hasPendingOsSchedule(s)
+    var hasLocalRisk = s.state === 'countdown' && !hasPendingOsRisk
+    var pollErrText = ''
+    if (pollFailureCount >= 2) {
+      if (hasPendingOsRisk) {
+        pollErrText = '与宿主连接中断，系统可能仍计划执行电源操作；请重试取消或在终端执行 shutdown /a'
+      } else if (hasLocalRisk) {
+        pollErrText = '与宿主连接中断，无法确认本地倒计时是否已取消；请检查 DSH 状态或重试取消'
+      }
+    }
+    var activeErrorText = cancelFailureText || pollErrText
 
     if (triggerBtn && titleSpan && statusDot) {
       triggerBtn.classList.toggle('dsh-aw-armed', s.mode !== 'off' && s.state === 'idle')
@@ -907,8 +977,7 @@
       .then(function (r) {
         if (tornDown) return null
         if (r.status === 404) {
-          var risky = currentState.state === 'countdown' || currentState.osScheduleState === 'scheduled'
-          if (risky) {
+          if (hasPendingOsSchedule(currentState)) {
             pollFailureCount += 1
             renderState()
             return null
@@ -946,8 +1015,10 @@
     if (attachTimer !== null) { window.clearTimeout(attachTimer); attachTimer = null }
     if (noteTimer !== null) { window.clearTimeout(noteTimer); noteTimer = null }
     if (bodyObserver) { try { bodyObserver.disconnect() } catch (e) { /* ignore */ } bodyObserver = null }
+    if (refBtnObserver) { try { refBtnObserver.disconnect() } catch (e) { /* ignore */ } refBtnObserver = null }
     if (navResizeObserver) { try { navResizeObserver.disconnect() } catch (e) { /* ignore */ } navResizeObserver = null }
     observedNav = null
+    observedRefBtn = null
 
     document.removeEventListener('pointerdown', onDocumentPointerDown)
     document.removeEventListener('keydown', onDocumentKeyDown)
@@ -983,9 +1054,11 @@
             return
           }
           var target = findSidebarInsertionPoint()
-          if (target && target.nav && target.beforeNode) {
-            if (entryWrap.parentElement !== target.nav || entryWrap.nextElementSibling !== target.beforeNode) {
+          if (target && target.nav) {
+            if (target.beforeNode && (entryWrap.parentElement !== target.nav || entryWrap.nextElementSibling !== target.beforeNode)) {
               scheduleAttach()
+            } else if (target.refBtn !== observedRefBtn) {
+              syncEntryGeometry(target.refBtn)
             }
           }
         })
