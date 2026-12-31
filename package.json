@@ -1,6 +1,6 @@
 {
   "name": "dsh-afterwork",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "DSH Afterwork — Automatically shut down, restart, sleep, hibernate, or lock Windows after DeepSeek Harness tasks complete. Native sidebar dropdown for DSH 0.4.x Desktop & Web. 下班助手：任务完成后自动关机/重启/睡眠/休眠/锁屏。",
   "main": "index.js",
   "files": [

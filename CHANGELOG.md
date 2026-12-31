@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.2.0 (2026-12-31)
+
+- **Post-task Sleep & reliable Lock screen (Windows)**:
+  - Added **Sleep** mode (`SetSuspendState(Suspend)` via hidden PowerShell) with cancellable countdown and local-process watchdog.
+  - Replaced `rundll32 user32.dll,LockWorkStation` with Win32 P/Invoke `LockWorkStation()` via hidden PowerShell, verifying its Boolean return value and `GetLastWin32Error()`.
+- **Cordis 4.x compatibility fix**:
+  - Replaced uninjected `ctx.setTimeout` access (which threw `cannot get property "std:timer" without inject` in DSH 0.4.x and prevented local sleep/hibernate/lock countdowns from firing) with native Node timers and clean disposal teardown.
+- **OS power lifecycle & concurrency hardening**:
+  - Added active 1s OS countdown readiness monitoring (`inbox.nextTurn`/`nextStep` & enumeration failures), live cancellation when enabling `onlyOnSuccess` on an errored batch, fresh activity baselines when arming from `off`, and bounded completion retries on transient enumeration failures.
+  - Added bounded timeouts and termination handling for `shutdown /s`, `/r`, `/a` and local executable lookups, `ERROR_NO_SHUTDOWN_IN_PROGRESS` (1116) reconciliation, snapshotted per-countdown timing derived from actual dispatch time, and host-scoped surviving `/s` & `/a` process tracking across reloads.
+  - Reserved request arrival order (`controlSeq`) at `/arm` route entry before body streaming and decoupled it from committed intent (`modeSeq`) so rejected arms cannot invalidate manual disarms and latest-arriving requests win.
+  - Added optional `trustedOrigins` allowlist in `cordis.patch.yml` for reverse-proxy Web UI deployments, and updated `SECURITY.md` with exact per-route request contracts.
+- **Sidebar UI & accessibility improvements**:
+  - Aligned sidebar trigger and dropdown menu styling with native DSH **More / 更多** entries.
+  - Added bounded `fetchJsonWithTimeout` (covering response-body reads) with `AbortController` teardown, non-overlapping polls, local countdown tick updates, and sequence guards across all control-response UI effects.
+  - Stacked countdown banner and secondary notices in a shared container to prevent occlusion; made trigger `aria-label` dynamic and moved alert announcements to a controlled live region.
+- **Tooling & tests**:
+  - Converted `scripts/submit-to-awesome.mjs` to ESM with credential-safe `GIT_ASKPASS` push, sanitized errors, isolated temp working directories, fork-readiness polling, `process.execPath` npm CLI execution, and CI verification.
+  - Expanded zero-dependency smoke test suite under a strict Cordis 4.x `ctx` proxy covering all state-machine, concurrency, UI, and script regressions.
+
 ## v0.1.0 (2026-12-31)
 
 Initial release of `dsh-afterwork`（下班助手）, evolved from `virggle/dsh-shutdown-after-task`.
